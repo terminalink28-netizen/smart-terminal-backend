@@ -26,7 +26,9 @@ enum TripStatus {
   DEPARTING
   DEPARTED
   ARRIVING
-  QUEUED // checked in at the terminal, waiting for its cooperative's boarding slot
+  QUEUED // checked in at the terminal. With a queueCooperativeId it is waiting in
+         // that cooperative's line; without one it is waiting for the dispatcher to
+         // assign it to a line.
   COMPLETED
   DELAYED
   CANCELLED
@@ -77,13 +79,16 @@ model User {
 }
 
 // A transport cooperative. Each cooperative has its own single boarding
-// slot at the terminal, so vans only queue behind vans of the SAME cooperative.
+// slot at the terminal, so vans only queue behind vans in the SAME queue.
+// The dispatcher decides which cooperative's queue a van joins when it is
+// scanned in; `vans` is only each van's usual (home) cooperative.
 model Cooperative {
   id        String   @id @default(uuid())
   name      String   @unique
   createdAt DateTime @default(now())
 
-  vans Van[]
+  vans        Van[]
+  queuedTrips Trip[] @relation("TripQueueCooperative")
 }
 
 model Van {
@@ -129,17 +134,24 @@ model Trip {
   availableSeats Int?
   totalSeats     Int?
 
-  route         Route               @relation(fields: [routeId], references: [id])
-  van           Van                 @relation(fields: [vanId], references: [id])
-  driver        User                @relation("TripDriver", fields: [driverId], references: [id])
-  statusHistory TripStatusHistory[]
-  gpsTelemetry  GpsTelemetry[]
-  qrScans       QrScanLog[]
+  // The terminal queue this trip joined on its RETURN leg, chosen by the
+  // dispatcher after the check-in scan. null while the van is checked in but
+  // has not been assigned to a queue yet.
+  queueCooperativeId String?
+
+  route            Route               @relation(fields: [routeId], references: [id])
+  van              Van                 @relation(fields: [vanId], references: [id])
+  driver           User                @relation("TripDriver", fields: [driverId], references: [id])
+  queueCooperative Cooperative?        @relation("TripQueueCooperative", fields: [queueCooperativeId], references: [id])
+  statusHistory    TripStatusHistory[]
+  gpsTelemetry     GpsTelemetry[]
+  qrScans          QrScanLog[]
 
   @@index([status])
   @@index([status, direction])
   @@index([driverId, status])
   @@index([vanId, status])
+  @@index([queueCooperativeId, status])
 }
 
 model TripStatusHistory {
