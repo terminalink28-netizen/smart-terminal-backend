@@ -19,34 +19,35 @@ const prisma  = new PrismaClient({ adapter });
 // A trip is a full round trip, made of two legs tracked by `direction`:
 //   OUTBOUND — municipality → terminal (driver self-starts here)
 //   RETURN   — terminal → municipality (entered only via the dispatcher's
-//              QR check-in at the terminal, or via queue promotion)
+//              QR check-in at the terminal)
 //
 // Both legs share the same BOARDING → DEPARTING → DEPARTED shape. There is
-// NO driver-side "approaching" step any more: once a van is DEPARTED on its
-// OUTBOUND leg it is simply "on the way", and the dispatcher's QR scan guards
-// TWO checkpoints at the terminal:
+// NO driver-side "approaching" step: once a van is DEPARTED on its OUTBOUND
+// leg it is simply "on the way", and the dispatcher guards the terminal:
 //
-//   1. CHECK-IN  — OUTBOUND + DEPARTED (or legacy ARRIVING) → QUEUED / BOARDING
-//   2. EXIT      — RETURN   + DEPARTING → DEPARTED (van leaves the terminal)
+//   1. CHECK-IN  — scan an OUTBOUND + DEPARTED (or legacy ARRIVING) van.
+//                  The van is now at the terminal and WAITING (status QUEUED,
+//                  queueCooperativeId = null). It does not join any queue yet.
+//   2. ASSIGN    — the dispatcher chooses which cooperative's queue the van
+//                  joins (assignTripToQueue). Straight to BOARDING if that
+//                  queue's boarding slot is free, otherwise QUEUED behind the
+//                  vans already in it. There can be many queues, one per
+//                  cooperative, and they never block each other.
+//   3. EXIT      — scan a RETURN + DEPARTING van → DEPARTED (van leaves).
 //
 // Everything else is driven by the driver's own buttons. The driver can NOT
 // move a RETURN trip to DEPARTED themselves (that is the exit scan), and
-// cannot COMPLETE an OUTBOUND trip (that is the check-in scan). A RETURN trip
-// that is DEPARTED is finished by the driver's own "Finish Trip" button.
+// cannot COMPLETE an OUTBOUND trip (that is the check-in scan).
 //
 // A driver may run several trips at the same time, as long as they start from
 // different municipalities (see assertNoDuplicateActiveTrip).
-//
-// Terminal boarding is a PER-COOPERATIVE resource: each cooperative has
-// its own single boarding slot, so a van only queues behind other vans
-// from the SAME cooperative, never behind vans from a different one.
 
 const VALID_TRANSITIONS = {
   BOARDING:   ['DEPARTING', 'DELAYED', 'CANCELLED'],
   DEPARTING:  ['DEPARTED', 'DELAYED'], // DEPARTED on RETURN leg is gated, see below
   DEPARTED:   ['DELAYED', 'COMPLETED'], // COMPLETED gated by direction, see below
   ARRIVING:   ['DELAYED', 'COMPLETED'], // legacy only — drivers can no longer move INTO this
-  QUEUED:     [], // only ever changed internally (promotion), never by API caller
+  QUEUED:     [], // only ever changed by the dispatcher (assign / promotion), never by the driver
   DELAYED:    ['BOARDING', 'DEPARTING', 'DEPARTED', 'COMPLETED'],
   COMPLETED:  [],
   CANCELLED:  [],
@@ -58,10 +59,13 @@ const ACTIVE_STATUSES = ['BOARDING', 'DEPARTING', 'DEPARTED', 'ARRIVING', 'QUEUE
 // Outbound statuses the dispatcher's check-in scan accepts.
 const CHECK_IN_STATUSES = ['DEPARTED', 'ARRIVING'];
 
+const DISPATCH_ROLES = ['DISPATCHER', 'ADMIN'];
+
 const TRIP_INCLUDE = {
   driver: { select: { id: true, name: true, contactNumber: true, contactNumbers: true } },
   route:  true,
   van:    { include: { cooperative: true } },
+  queueCooperative: true,
 };
 
 // GPS ingestion limits
@@ -100,6 +104,16 @@ function handleError(res, error, context, fallbackMessage = 'Internal server err
   return res.status(500).json({ error: fallbackMessage });
 }
 
+// Only dispatchers and admins may manage terminal queues. (If the auth
+// middleware does not put a role on req.user, the route's own role guard is
+// what protects these endpoints.)
+function assertDispatcher(req) {
+  const role = req.user?.role;
+  if (role && !DISPATCH_ROLES.includes(role)) {
+    throw new HttpError(403, 'Only a dispatcher can manage terminal queues.');
+  }
+}
+
 function broadcastStartTracking(trip) {
   try {
     const io = getIo();
@@ -128,6 +142,12 @@ function broadcastStopTracking(tripId, driverId) {
 // retries) so the duplicate-trip check below can't be raced.
 async function lockDriver(tx, driverId) {
   await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${String(driverId)}))`;
+}
+
+// Serialises changes to ONE terminal queue so two assignments can't both
+// grab the same free boarding slot.
+async function lockQueue(tx, cooperativeId) {
+  await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`queue:${cooperativeId}`}))`;
 }
 
 // A driver may run several trips at once, but only ONE per municipality
@@ -164,18 +184,27 @@ async function releaseVanIfFree(tx, vanId, finishedTripId) {
   }
 }
 
-// Promotes the longest-waiting QUEUED (RETURN-leg) trip for ONE cooperative
-// into BOARDING once that cooperative's terminal boarding slot frees up.
-// `cooperativeId` may be null — vans with no cooperative assigned share one
-// "unassigned" slot together, scoped the same way as a real cooperative.
+// A RETURN trip that has been scanned in but not yet put into a queue.
+const isPendingQueue = (trip) =>
+  trip.direction === 'RETURN' && trip.status === 'QUEUED' && !trip.queueCooperativeId;
+
+// Which queue a trip belongs to. Falls back to the van's own cooperative for
+// trips that were already boarding before queues became a dispatcher choice.
+const laneIdOf = (trip) => trip.queueCooperativeId ?? trip.van?.cooperativeId ?? null;
+
+// Promotes the longest-waiting QUEUED trip in ONE queue into BOARDING once
+// that queue's terminal boarding slot frees up. Trips that have not been
+// assigned to a queue yet are never promoted.
 async function promoteNextQueuedTrip(tx, cooperativeId) {
+  if (!cooperativeId) return null;
+
   const stillBoardingAtTerminal = await tx.trip.findFirst({
-    where: { status: 'BOARDING', direction: 'RETURN', van: { cooperativeId } },
+    where: { status: 'BOARDING', direction: 'RETURN', queueCooperativeId: cooperativeId },
   });
   if (stillBoardingAtTerminal) return null;
 
   const next = await tx.trip.findFirst({
-    where: { status: 'QUEUED', direction: 'RETURN', van: { cooperativeId } },
+    where: { status: 'QUEUED', direction: 'RETURN', queueCooperativeId: cooperativeId },
     orderBy: { actualArrival: 'asc' }, // first checked in = first in line
   });
   if (!next) return null;
@@ -193,33 +222,19 @@ async function promoteNextQueuedTrip(tx, cooperativeId) {
   return promoted;
 }
 
-// ─── 0. Dispatcher: vans currently AT (or heading to) the terminal ──────────
+// ─── 0. Dispatcher: the terminal — queues, and vans waiting for one ──────────
+//
+// Returns { lanes, pending, cooperatives }:
+//   lanes        one per cooperative queue (including empty ones, so the
+//                dispatcher can choose them), each with the vans waiting for
+//                their exit scan (`departing`), the van boarding now
+//                (`boarding`) and those in line (`queued`, with queuePosition)
+//   pending      vans that were scanned in and are waiting to be assigned
+//   cooperatives every queue the dispatcher can choose from
 
 export const getTerminalVans = async (req, res) => {
   try {
-    const [
-      idleVans,
-      awaitingCheckIn,
-      boardingAtTerminal,
-      departingAtTerminal,
-      queuedAtTerminal,
-      cooperatives,
-    ] = await Promise.all([
-      prisma.van.findMany({
-        where: { status: 'IDLE' },
-        include: {
-          driver: { select: { id: true, name: true, contactNumber: true, contactNumbers: true } },
-          cooperative: true,
-        },
-        orderBy: { plateNumber: 'asc' },
-      }),
-      // Outbound vans that left their municipality and are waiting for the
-      // dispatcher's check-in scan (no driver "approaching" step any more).
-      prisma.trip.findMany({
-        where: { status: { in: CHECK_IN_STATUSES }, direction: 'OUTBOUND' },
-        include: TRIP_INCLUDE,
-        orderBy: { scheduledTime: 'asc' },
-      }),
+    const [boardingAtTerminal, departingAtTerminal, queuedAtTerminal, cooperatives] = await Promise.all([
       prisma.trip.findMany({
         where: { status: 'BOARDING', direction: 'RETURN' },
         include: TRIP_INCLUDE,
@@ -240,31 +255,26 @@ export const getTerminalVans = async (req, res) => {
       prisma.cooperative.findMany({ orderBy: { name: 'asc' } }),
     ]);
 
-    const groups = new Map();
-    const ensureGroup = (id, name) => {
-      const key = id ?? 'unassigned';
-      if (!groups.has(key)) {
-        groups.set(key, {
-          cooperativeId: id ?? null,
-          cooperativeName: name,
-          awaitingScan: [],
-          departing: [],
-          boarding: [],
-          queued: [],
-          idle: [],
-        });
+    const lanes = new Map();
+    const ensureLane = (id, name) => {
+      const key = id ?? 'none';
+      if (!lanes.has(key)) {
+        lanes.set(key, { cooperativeId: id ?? null, cooperativeName: name, departing: [], boarding: [], queued: [] });
       }
-      return groups.get(key);
+      return lanes.get(key);
     };
+    for (const c of cooperatives) ensureLane(c.id, c.name);
 
-    for (const c of cooperatives) ensureGroup(c.id, c.name);
-    ensureGroup(null, 'Unassigned');
+    const laneFor = (trip) =>
+      ensureLane(laneIdOf(trip), trip.queueCooperative?.name ?? trip.van?.cooperative?.name ?? 'No queue');
 
     const toEntry = (trip) => ({
       vanId: trip.van.id,
       plateNumber: trip.van.plateNumber,
       capacity: trip.van.capacity,
+      homeCooperativeId: trip.van.cooperativeId ?? null,
       driver: trip.driver,
+      checkedInAt: trip.actualArrival ?? null,
       trip: {
         id: trip.id,
         status: trip.status,
@@ -276,53 +286,162 @@ export const getTerminalVans = async (req, res) => {
       },
     });
 
-    for (const trip of awaitingCheckIn) {
-      ensureGroup(trip.van.cooperativeId, trip.van.cooperative?.name ?? 'Unassigned').awaitingScan.push(toEntry(trip));
-    }
-    for (const trip of departingAtTerminal) {
-      ensureGroup(trip.van.cooperativeId, trip.van.cooperative?.name ?? 'Unassigned').departing.push(toEntry(trip));
-    }
-    for (const trip of boardingAtTerminal) {
-      ensureGroup(trip.van.cooperativeId, trip.van.cooperative?.name ?? 'Unassigned').boarding.push(toEntry(trip));
-    }
+    for (const trip of departingAtTerminal) laneFor(trip).departing.push(toEntry(trip));
+    for (const trip of boardingAtTerminal) laneFor(trip).boarding.push(toEntry(trip));
 
-    // queuedAtTerminal is ordered earliest-first overall; rank must be
-    // computed within each cooperative's own line, so re-rank per group.
-    const queuedByGroup = new Map();
+    // queuedAtTerminal is ordered earliest-first overall. Vans without a queue
+    // are "pending"; the rest are ranked within their own queue.
+    const pending = [];
+    const rankByLane = new Map();
     for (const trip of queuedAtTerminal) {
-      const key = trip.van.cooperativeId ?? 'unassigned';
-      if (!queuedByGroup.has(key)) queuedByGroup.set(key, []);
-      queuedByGroup.get(key).push(trip);
-    }
-    for (const trips of queuedByGroup.values()) {
-      const first = trips[0];
-      const group = ensureGroup(first.van.cooperativeId, first.van.cooperative?.name ?? 'Unassigned');
-      group.queued = trips.map((trip, index) => ({ ...toEntry(trip), queuePosition: index + 1 }));
-    }
-
-    for (const van of idleVans) {
-      ensureGroup(van.cooperativeId, van.cooperative?.name ?? 'Unassigned').idle.push({
-        vanId: van.id,
-        plateNumber: van.plateNumber,
-        capacity: van.capacity,
-        driver: van.driver ?? null,
-      });
+      if (isPendingQueue(trip)) {
+        pending.push(toEntry(trip));
+        continue;
+      }
+      const lane = laneFor(trip);
+      const key = lane.cooperativeId ?? 'none';
+      const position = (rankByLane.get(key) ?? 0) + 1;
+      rankByLane.set(key, position);
+      lane.queued.push({ ...toEntry(trip), queuePosition: position });
     }
 
-    const result = Array.from(groups.values())
-      .filter(
-        (g) =>
-          g.awaitingScan.length ||
-          g.departing.length ||
-          g.boarding.length ||
-          g.queued.length ||
-          g.idle.length,
-      )
-      .sort((a, b) => a.cooperativeName.localeCompare(b.cooperativeName));
-
-    return res.status(200).json(result);
+    return res.status(200).json({
+      lanes: Array.from(lanes.values()).sort((a, b) => a.cooperativeName.localeCompare(b.cooperativeName)),
+      pending,
+      cooperatives: cooperatives.map((c) => ({ id: c.id, name: c.name })),
+    });
   } catch (error) {
     return handleError(res, error, 'getTerminalVans', 'Failed to load vans at the terminal.');
+  }
+};
+
+// ─── 0a. Dispatcher: assign a scanned-in van to a queue ──────────────────────
+//
+// PATCH /trips/:id/queue  { cooperativeId }
+// Works for a van that was just scanned in and is waiting, and also lets the
+// dispatcher move a van that is already waiting in line to a different queue.
+// A van that is already BOARDING cannot be moved.
+
+export const assignTripToQueue = async (req, res) => {
+  try {
+    assertDispatcher(req);
+
+    const { id } = req.params;
+    const { cooperativeId } = req.body ?? {};
+    const userId = req.user?.id;
+
+    if (!userId) throw new HttpError(401, 'Authentication required.');
+    if (typeof cooperativeId !== 'string' || !cooperativeId) {
+      throw new HttpError(400, 'cooperativeId is required.');
+    }
+
+    const result = await prisma.$transaction(async (tx) => {
+      await lockQueue(tx, cooperativeId);
+
+      const trip = await tx.trip.findUnique({
+        where: { id },
+        include: { van: true },
+      });
+      if (!trip) throw new HttpError(404, 'Trip not found.');
+
+      if (trip.direction !== 'RETURN' || trip.status !== 'QUEUED') {
+        throw new HttpError(
+          400,
+          trip.status === 'BOARDING'
+            ? 'This van is already boarding, so it can no longer be moved to another queue.'
+            : 'Only a van that was scanned in at the terminal and is waiting can be assigned to a queue.',
+        );
+      }
+
+      const cooperative = await tx.cooperative.findUnique({ where: { id: cooperativeId } });
+      if (!cooperative) throw new HttpError(404, 'That queue no longer exists.');
+
+      const boardingNow = await tx.trip.findFirst({
+        where: { status: 'BOARDING', direction: 'RETURN', queueCooperativeId: cooperativeId, id: { not: id } },
+      });
+      const nextStatus = boardingNow ? 'QUEUED' : 'BOARDING';
+
+      const updated = await tx.trip.update({
+        where: { id },
+        data: { status: nextStatus, queueCooperativeId: cooperativeId },
+        include: TRIP_INCLUDE,
+      });
+
+      await tx.tripStatusHistory.create({
+        data: { tripId: id, status: nextStatus, recordedById: userId },
+      });
+
+      await tx.qrScanLog.create({
+        data: {
+          tripId: id,
+          vanId: trip.vanId,
+          scannedById: userId,
+          action: nextStatus === 'BOARDING' ? 'TERMINAL_QUEUE_BOARDING' : 'TERMINAL_QUEUE_QUEUED',
+        },
+      });
+
+      // Remember the queue as the van's usual cooperative the first time.
+      if (!trip.van.cooperativeId) {
+        await tx.van.update({ where: { id: trip.vanId }, data: { cooperativeId } });
+      }
+
+      let queuePosition = null;
+      if (nextStatus === 'QUEUED') {
+        const ahead = await tx.trip.count({
+          where: {
+            status: 'QUEUED',
+            direction: 'RETURN',
+            queueCooperativeId: cooperativeId,
+            id: { not: id },
+            actualArrival: { lt: updated.actualArrival ?? new Date() },
+          },
+        });
+        queuePosition = ahead + 1;
+      }
+
+      return { trip: updated, queued: nextStatus === 'QUEUED', queuePosition, cooperativeName: cooperative.name };
+    });
+
+    emitFleetEvent('trip_status_changed', {
+      tripId: result.trip.id,
+      status: result.trip.status,
+      trip: result.trip,
+    });
+
+    const plate = result.trip.van?.plateNumber ?? 'Van';
+    const message = result.queued
+      ? `${plate} assigned to ${result.cooperativeName}: position ${result.queuePosition} in line.`
+      : `${plate} assigned to ${result.cooperativeName}: now boarding for the return trip.`;
+
+    return res.status(200).json({
+      message,
+      trip: result.trip,
+      queued: result.queued,
+      queuePosition: result.queuePosition,
+    });
+  } catch (error) {
+    return handleError(res, error, 'assignTripToQueue', 'Failed to assign the van to a queue.');
+  }
+};
+
+// ─── 0a2. Dispatcher: add a queue (cooperative) ──────────────────────────────
+
+export const createCooperative = async (req, res) => {
+  try {
+    assertDispatcher(req);
+
+    const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+    if (name.length < 2 || name.length > 60) {
+      throw new HttpError(400, 'A queue name must be between 2 and 60 characters.');
+    }
+
+    const cooperative = await prisma.cooperative.create({ data: { name } });
+    return res.status(201).json({ id: cooperative.id, name: cooperative.name });
+  } catch (error) {
+    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
+      return res.status(409).json({ error: 'A queue with that name already exists.' });
+    }
+    return handleError(res, error, 'createCooperative', 'Failed to add the queue.');
   }
 };
 
@@ -574,11 +693,10 @@ export const updateTripStatus = async (req, res) => {
         await releaseVanIfFree(tx, trip.vanId, id);
       }
 
-      // Leaving the cooperative's BOARDING slot (RETURN leg) frees it up —
-      // advance whichever queued van, from the SAME cooperative, has been
-      // waiting longest.
+      // Leaving the queue's BOARDING slot (RETURN leg) frees it up —
+      // advance whichever van in the SAME queue has been waiting longest.
       if (trip.status === 'BOARDING' && trip.direction === 'RETURN' && newStatus !== 'BOARDING') {
-        promotedTrip = await promoteNextQueuedTrip(tx, trip.van.cooperativeId);
+        promotedTrip = await promoteNextQueuedTrip(tx, trip.queueCooperativeId ?? trip.van.cooperativeId);
       }
 
       return updated;
@@ -612,17 +730,14 @@ export const updateTripStatus = async (req, res) => {
 
 // ─── 2. QR scan handler — the two terminal checkpoints ───────────────────────
 //
-// The dispatcher's scan guards TWO checkpoints at the terminal:
+// CHECK-IN — a van on its OUTBOUND leg has left its municipality (DEPARTED,
+//   or legacy ARRIVING). Scanning it records that it reached the terminal.
+//   The van now WAITS (status QUEUED, no queue yet): it is the dispatcher who
+//   chooses which cooperative's queue it joins (assignTripToQueue).
 //
-//   CHECK-IN — a van on its OUTBOUND leg has left its municipality
-//     (DEPARTED, or legacy ARRIVING). Scanning it checks it into its
-//     cooperative's terminal queue: straight to BOARDING if that
-//     cooperative's slot is free, otherwise QUEUED behind other vans from
-//     the same cooperative (other cooperatives never block each other).
-//
-//   EXIT — a van on its RETURN leg has tapped "Ready to Depart" (DEPARTING).
-//     Scanning it confirms it physically left the terminal: DEPARTED, and
-//     the actual departure time is recorded.
+// EXIT — a van on its RETURN leg has tapped "Ready to Depart" (DEPARTING).
+//   Scanning it confirms it physically left the terminal: DEPARTED, and the
+//   actual departure time is recorded.
 //
 // A van may have several active trips. The scan picks the scannable one
 // automatically (exit scans first, then the oldest outbound trip). The app
@@ -691,13 +806,7 @@ export const handleQrScan = async (req, res) => {
           },
         });
 
-        return {
-          kind: 'EXIT',
-          trip: departed,
-          queued: false,
-          queuePosition: null,
-          cooperativeName: van.cooperative?.name ?? null,
-        };
+        return { kind: 'EXIT', trip: departed, needsQueue: false };
       }
 
       // ── CHECK-IN scan: OUTBOUND leg, van has reached the terminal ──
@@ -705,7 +814,9 @@ export const handleQrScan = async (req, res) => {
         const hint =
           trip.direction === 'RETURN'
             ? trip.status === 'QUEUED'
-              ? `${van.plateNumber} already checked in and is queued for boarding.`
+              ? trip.queueCooperativeId
+                ? `${van.plateNumber} already checked in and is waiting in a queue.`
+                : `${van.plateNumber} already checked in and is waiting for you to assign it to a queue.`
               : trip.status === 'BOARDING'
                 ? `${van.plateNumber} is still boarding — ask the driver to tap "Ready to Depart" first.`
                 : `${van.plateNumber} has already left the terminal — no scan needed.`
@@ -717,24 +828,20 @@ export const handleQrScan = async (req, res) => {
         throw new HttpError(400, hint);
       }
 
-      const currentlyBoardingAtTerminal = await tx.trip.findFirst({
-        where: { status: 'BOARDING', direction: 'RETURN', van: { cooperativeId: van.cooperativeId } },
-      });
-
-      const nextStatus = currentlyBoardingAtTerminal ? 'QUEUED' : 'BOARDING';
-
+      // The van is at the terminal now, waiting for the dispatcher to choose its queue.
       const updated = await tx.trip.update({
         where: { id: trip.id },
         data: {
-          status: nextStatus,
+          status: 'QUEUED',
           direction: 'RETURN',
+          queueCooperativeId: null,
           actualArrival: trip.actualArrival ?? new Date(),
         },
         include: TRIP_INCLUDE,
       });
 
       await tx.tripStatusHistory.create({
-        data: { tripId: trip.id, status: nextStatus, recordedById: userId },
+        data: { tripId: trip.id, status: 'QUEUED', recordedById: userId },
       });
 
       await tx.qrScanLog.create({
@@ -742,30 +849,11 @@ export const handleQrScan = async (req, res) => {
           tripId: trip.id,
           vanId,
           scannedById: userId,
-          action: nextStatus === 'BOARDING' ? 'TERMINAL_CHECK_IN_BOARDING' : 'TERMINAL_CHECK_IN_QUEUED',
+          action: 'TERMINAL_CHECK_IN',
         },
       });
 
-      let queuePosition = null;
-      if (nextStatus === 'QUEUED') {
-        const aheadCount = await tx.trip.count({
-          where: {
-            status: 'QUEUED',
-            direction: 'RETURN',
-            actualArrival: { lt: updated.actualArrival },
-            van: { cooperativeId: van.cooperativeId },
-          },
-        });
-        queuePosition = aheadCount + 1;
-      }
-
-      return {
-        kind: 'CHECK_IN',
-        trip: updated,
-        queued: nextStatus === 'QUEUED',
-        queuePosition,
-        cooperativeName: van.cooperative?.name ?? null,
-      };
+      return { kind: 'CHECK_IN', trip: updated, needsQueue: true };
     });
 
     emitFleetEvent('trip_status_changed', {
@@ -774,22 +862,19 @@ export const handleQrScan = async (req, res) => {
       trip: result.trip,
     });
 
-    const plate   = result.trip.van?.plateNumber ?? 'Van';
-    const coopTag = result.cooperativeName ? ` (${result.cooperativeName})` : '';
-    const dest    = result.trip.route?.origin ?? 'its municipality';
+    const plate = result.trip.van?.plateNumber ?? 'Van';
+    const dest  = result.trip.route?.origin ?? 'its municipality';
     const message =
       result.kind === 'EXIT'
-        ? `${plate}${coopTag} cleared to leave — departed for ${dest}.`
-        : result.queued
-          ? `${plate}${coopTag} checked in — queued for boarding, position ${result.queuePosition}.`
-          : `${plate}${coopTag} checked in — now boarding for the return trip.`;
+        ? `${plate} cleared to leave — departed for ${dest}.`
+        : `${plate} checked in. Choose which queue it joins.`;
 
     return res.status(200).json({
       message,
       kind: result.kind,
       trip: result.trip,
-      queued: result.queued,
-      queuePosition: result.queuePosition,
+      needsQueue: result.needsQueue,
+      homeCooperativeId: result.trip.van?.cooperativeId ?? null,
     });
   } catch (error) {
     return handleError(res, error, 'handleQrScan', 'Failed to process QR scan.');
