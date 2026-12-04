@@ -97,10 +97,10 @@ model User {
 // =====================================================
 
 model Cooperative {
-  acronym       String?
-  registeredBase String?
   id        String   @id @default(uuid())
   name      String   @unique
+  acronym       String?
+  registeredBase String?
   createdAt DateTime @default(now())
   isActive  Boolean  @default(true)
 
