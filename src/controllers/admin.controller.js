@@ -487,3 +487,318 @@ export const rejectDriver = async (req, res) => {
     return sendError(res, error, 'Reject Driver Error', 'Failed to reject driver.');
   }
 };
+
+
+// ─── Cooperative Management ───
+
+// GET /api/admin/cooperatives
+export const getCooperatives = async (req, res) => {
+  try {
+    const cooperatives = await prisma.cooperative.findMany({
+      include: {
+        municipalities: {
+          include: {
+            municipality: {
+              select: {
+                id: true,
+                name: true,
+              },
+            },
+          },
+          orderBy: {
+            municipality: {
+              name: 'asc',
+            },
+          },
+        },
+      },
+      orderBy: {
+        name: 'asc',
+      },
+    });
+
+    return res.status(200).json({
+      success: true,
+      cooperatives: cooperatives.map((cooperative) => ({
+        id: cooperative.id,
+        name: cooperative.name,
+        isActive: cooperative.isActive,
+        createdAt: cooperative.createdAt,
+        municipalities: cooperative.municipalities.map(
+          (item) => item.municipality
+        ),
+      })),
+    });
+  } catch (error) {
+    return sendError(
+      res,
+      error,
+      'Get Cooperatives Error',
+      'Failed to load cooperatives.'
+    );
+  }
+};
+
+// POST /api/admin/cooperatives
+export const createCooperative = async (req, res) => {
+  try {
+    const name =
+      typeof req.body.name === 'string' ? req.body.name.trim() : '';
+
+    const municipalityIds = req.body.municipalityIds;
+
+    if (!name || name.length < 2 || name.length > 100) {
+      throw new HttpError(
+        400,
+        'Cooperative name must be between 2 and 100 characters.'
+      );
+    }
+
+    if (
+      !Array.isArray(municipalityIds) ||
+      municipalityIds.length === 0
+    ) {
+      throw new HttpError(
+        400,
+        'Select at least one municipality.'
+      );
+    }
+
+    const uniqueMunicipalityIds = [...new Set(municipalityIds)];
+
+    if (
+      uniqueMunicipalityIds.some(
+        (id) => typeof id !== 'string' || !id.trim()
+      )
+    ) {
+      throw new HttpError(400, 'Invalid municipality selection.');
+    }
+
+    const existingMunicipalities = await prisma.municipality.findMany({
+      where: {
+        id: {
+          in: uniqueMunicipalityIds,
+        },
+      },
+      select: {
+        id: true,
+      },
+    });
+
+    if (existingMunicipalities.length !== uniqueMunicipalityIds.length) {
+      throw new HttpError(
+        400,
+        'One or more selected municipalities do not exist.'
+      );
+    }
+
+    const cooperative = await prisma.cooperative.create({
+      data: {
+        name,
+        isActive: true,
+        municipalities: {
+          create: uniqueMunicipalityIds.map((municipalityId) => ({
+            municipality: {
+              connect: {
+                id: municipalityId,
+              },
+            },
+          })),
+        },
+      },
+      include: {
+        municipalities: {
+          include: {
+            municipality: {
+              select: {
+                id: true,
+                name: true,
+              },
+            },
+          },
+        },
+      },
+    });
+
+    await writeAudit(req, {
+      action: 'COOPERATIVE_CREATED',
+      targetType: 'Cooperative',
+      target: cooperative.name,
+      details: `Created cooperative serving ${uniqueMunicipalityIds.length} municipality/municipalities.`,
+    });
+
+    return res.status(201).json({
+      success: true,
+      message: 'Cooperative created successfully.',
+      cooperative: {
+        id: cooperative.id,
+        name: cooperative.name,
+        isActive: cooperative.isActive,
+        createdAt: cooperative.createdAt,
+        municipalities: cooperative.municipalities.map(
+          (item) => item.municipality
+        ),
+      },
+    });
+  } catch (error) {
+    return sendError(
+      res,
+      error,
+      'Create Cooperative Error',
+      'Failed to create cooperative.',
+      'A cooperative with that name already exists.'
+    );
+  }
+};
+
+// PATCH /api/admin/cooperatives/:id
+// Supports editing the name, municipality coverage, or active status.
+export const updateCooperative = async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { name, municipalityIds, isActive } = req.body;
+
+    const data = {};
+
+    if (name !== undefined) {
+      if (
+        typeof name !== 'string' ||
+        name.trim().length < 2 ||
+        name.trim().length > 100
+      ) {
+        throw new HttpError(
+          400,
+          'Cooperative name must be between 2 and 100 characters.'
+        );
+      }
+
+      data.name = name.trim();
+    }
+
+    if (isActive !== undefined) {
+      if (typeof isActive !== 'boolean') {
+        throw new HttpError(400, 'isActive must be true or false.');
+      }
+
+      data.isActive = isActive;
+    }
+
+    let uniqueMunicipalityIds;
+
+    if (municipalityIds !== undefined) {
+      if (
+        !Array.isArray(municipalityIds) ||
+        municipalityIds.length === 0
+      ) {
+        throw new HttpError(
+          400,
+          'A cooperative must serve at least one municipality.'
+        );
+      }
+
+      uniqueMunicipalityIds = [...new Set(municipalityIds)];
+
+      if (
+        uniqueMunicipalityIds.some(
+          (municipalityId) =>
+            typeof municipalityId !== 'string' ||
+            !municipalityId.trim()
+        )
+      ) {
+        throw new HttpError(400, 'Invalid municipality selection.');
+      }
+
+      const existingMunicipalities = await prisma.municipality.findMany({
+        where: {
+          id: {
+            in: uniqueMunicipalityIds,
+          },
+        },
+        select: {
+          id: true,
+        },
+      });
+
+      if (
+        existingMunicipalities.length !== uniqueMunicipalityIds.length
+      ) {
+        throw new HttpError(
+          400,
+          'One or more selected municipalities do not exist.'
+        );
+      }
+    }
+
+    if (
+      Object.keys(data).length === 0 &&
+      uniqueMunicipalityIds === undefined
+    ) {
+      throw new HttpError(400, 'No changes were provided.');
+    }
+
+    const cooperative = await prisma.$transaction(async (tx) => {
+      if (uniqueMunicipalityIds !== undefined) {
+        await tx.cooperativeMunicipality.deleteMany({
+          where: {
+            cooperativeId: id,
+          },
+        });
+
+        await tx.cooperativeMunicipality.createMany({
+          data: uniqueMunicipalityIds.map((municipalityId) => ({
+            cooperativeId: id,
+            municipalityId,
+          })),
+        });
+      }
+
+      return tx.cooperative.update({
+        where: {
+          id,
+        },
+        data,
+        include: {
+          municipalities: {
+            include: {
+              municipality: {
+                select: {
+                  id: true,
+                  name: true,
+                },
+              },
+            },
+          },
+        },
+      });
+    });
+
+    await writeAudit(req, {
+      action: 'COOPERATIVE_UPDATED',
+      targetType: 'Cooperative',
+      target: cooperative.name,
+      details: 'Updated cooperative details and/or municipality coverage.',
+    });
+
+    return res.status(200).json({
+      success: true,
+      message: 'Cooperative updated successfully.',
+      cooperative: {
+        id: cooperative.id,
+        name: cooperative.name,
+        isActive: cooperative.isActive,
+        createdAt: cooperative.createdAt,
+        municipalities: cooperative.municipalities.map(
+          (item) => item.municipality
+        ),
+      },
+    });
+  } catch (error) {
+    return sendError(
+      res,
+      error,
+      'Update Cooperative Error',
+      'Failed to update cooperative.',
+      'A cooperative with that name already exists.'
+    );
+  }
+};
