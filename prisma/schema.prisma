@@ -97,6 +97,8 @@ model User {
 // =====================================================
 
 model Cooperative {
+  acronym       String?
+  registeredBase String?
   id        String   @id @default(uuid())
   name      String   @unique
   createdAt DateTime @default(now())
