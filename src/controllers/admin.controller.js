@@ -1,21 +1,34 @@
 // src/controllers/admin.controller.js
+
 import { PrismaClient, Prisma } from '@prisma/client';
 import bcrypt from 'bcrypt';
 import pg from 'pg';
 import { PrismaPg } from '@prisma/adapter-pg';
 import { signVanQrToken } from '../utils/qr.util.js';
 
-const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL });
+const pool = new pg.Pool({
+  connectionString: process.env.DATABASE_URL,
+});
+
 const adapter = new PrismaPg(pool);
 const prisma = new PrismaClient({ adapter });
 
-const ACTIVE_TRIP_STATUSES = ['BOARDING', 'DEPARTING', 'DEPARTED', 'ARRIVING', 'QUEUED', 'DELAYED'];
+const ACTIVE_TRIP_STATUSES = [
+  'BOARDING',
+  'DEPARTING',
+  'DEPARTED',
+  'ARRIVING',
+  'QUEUED',
+  'DELAYED',
+];
+
 const VALID_ROLES = ['ADMIN', 'DISPATCHER', 'DRIVER'];
 
 const AUDIT_DEFAULT_LIMIT = 50;
-const AUDIT_MAX_LIMIT = 5000; // the CSV export asks for the max
+const AUDIT_MAX_LIMIT = 5000;
 
-// A user as it is safe to send to the browser (never the hashes).
+// A user as it is safe to send to the browser.
+// Never send password hashes or PIN hashes.
 const SAFE_USER_SELECT = {
   id: true,
   name: true,
@@ -26,10 +39,15 @@ const SAFE_USER_SELECT = {
   isActive: true,
   approvalStatus: true,
   assignedVanId: true,
-  assignedVan: { select: { id: true, plateNumber: true } },
+  assignedVan: {
+    select: {
+      id: true,
+      plateNumber: true,
+    },
+  },
 };
 
-// ─── Helpers ──────────────────────────────────────────────────────────────────
+// ─── Helpers ─────────────────────────────────────────────────────────────────
 
 class HttpError extends Error {
   constructor(statusCode, message) {
@@ -38,36 +56,83 @@ class HttpError extends Error {
   }
 }
 
-function sendError(res, error, context, fallback, conflictMessage) {
+function sendError(
+  res,
+  error,
+  context,
+  fallback,
+  conflictMessage
+) {
   if (error instanceof HttpError) {
-    return res.status(error.statusCode).json({ error: error.message });
+    return res.status(error.statusCode).json({
+      success: false,
+      error: error.message,
+    });
   }
+
   if (error instanceof Prisma.PrismaClientKnownRequestError) {
-    if (error.code === 'P2025') return res.status(404).json({ error: 'That record no longer exists.' });
-    if (error.code === 'P2002') {
-      return res.status(409).json({ error: conflictMessage ?? 'That value is already in use.' });
+    if (error.code === 'P2025') {
+      return res.status(404).json({
+        success: false,
+        error: 'That record no longer exists.',
+      });
     }
+
+    if (error.code === 'P2002') {
+      return res.status(409).json({
+        success: false,
+        error: conflictMessage ?? 'That value is already in use.',
+      });
+    }
+
     if (error.code === 'P2003') {
-      return res.status(409).json({ error: conflictMessage ?? 'This record is still in use by other data.' });
+      return res.status(409).json({
+        success: false,
+        error:
+          conflictMessage ??
+          'This record is still in use by other data.',
+      });
     }
   }
+
   console.error(`[${context}]`, error);
-  return res.status(500).json({ error: fallback });
+
+  return res.status(500).json({
+    success: false,
+    error: fallback ?? 'An unexpected server error occurred.',
+  });
 }
 
 /**
- * Writes one audit entry for the signed-in admin. Never throws — an audit
- * failure must not undo or block the action that was just completed.
- * Exported so the auth and trip controllers can log through the same path.
+ * Writes one audit entry for the signed-in admin.
+ *
+ * Never throws. An audit failure must not undo or block
+ * the action that was just completed.
+ *
+ * Exported so auth and trip controllers can use the same function.
  */
-export async function writeAudit(req, { action, targetType, target, details }) {
+export async function writeAudit(
+  req,
+  { action, targetType, target, details }
+) {
   try {
     const actorId = req.user?.id ?? null;
+
     let actorName = req.user?.name ?? null;
+
     if (!actorName && actorId) {
-      const actor = await prisma.user.findUnique({ where: { id: actorId }, select: { name: true } });
+      const actor = await prisma.user.findUnique({
+        where: {
+          id: actorId,
+        },
+        select: {
+          name: true,
+        },
+      });
+
       actorName = actor?.name ?? null;
     }
+
     await prisma.auditLog.create({
       data: {
         actorId,
@@ -83,65 +148,162 @@ export async function writeAudit(req, { action, targetType, target, details }) {
   }
 }
 
-// ─── Dashboard Stats ───
+// ─── Dashboard Stats ─────────────────────────────────────────────────────────
 
 export const getSystemStats = async (req, res) => {
   try {
-    const [totalUsers, totalVans, totalTrips, activeTrips, staff, fleet] = await Promise.all([
+    const [
+      totalUsers,
+      totalVans,
+      totalTrips,
+      activeTrips,
+      staff,
+      fleet,
+    ] = await Promise.all([
       prisma.user.count(),
+
       prisma.van.count(),
+
       prisma.trip.count(),
-      prisma.trip.count({ where: { status: { in: ACTIVE_TRIP_STATUSES } } }),
-      prisma.user.findMany({ select: SAFE_USER_SELECT, orderBy: { name: 'asc' } }),
+
+      prisma.trip.count({
+        where: {
+          status: {
+            in: ACTIVE_TRIP_STATUSES,
+          },
+        },
+      }),
+
+      prisma.user.findMany({
+        select: SAFE_USER_SELECT,
+        orderBy: {
+          name: 'asc',
+        },
+      }),
+
       prisma.van.findMany({
-        orderBy: { plateNumber: 'asc' },
-        include: { driver: { select: { id: true, name: true } } },
+        orderBy: {
+          plateNumber: 'asc',
+        },
+        include: {
+          driver: {
+            select: {
+              id: true,
+              name: true,
+            },
+          },
+        },
       }),
     ]);
 
-    // Every van's permanent scan token, so the admin table can show a QR for any van.
-    const fleetWithQr = fleet.map((van) => ({ ...van, qrToken: signVanQrToken(van.id) }));
+    // Every van's permanent scan token, so the admin table
+    // can show a QR code for any van.
+    const fleetWithQr = fleet.map((van) => ({
+      ...van,
+      qrToken: signVanQrToken(van.id),
+    }));
 
     return res.status(200).json({
-      stats: { totalUsers, totalVans, totalTrips, activeTrips },
+      stats: {
+        totalUsers,
+        totalVans,
+        totalTrips,
+        activeTrips,
+      },
       staff,
       fleet: fleetWithQr,
     });
   } catch (error) {
-    return sendError(res, error, 'Admin Stats Error', 'Failed to fetch system stats.');
+    return sendError(
+      res,
+      error,
+      'Admin Stats Error',
+      'Failed to fetch system stats.'
+    );
   }
 };
 
-// ─── Staff Management ───
+// ─── Staff Management ────────────────────────────────────────────────────────
 
 export const createUser = async (req, res) => {
   try {
-    const { name, email, role, driverId, password, vanId } = req.body;
+    const {
+      name,
+      email,
+      role,
+      driverId,
+      password,
+      vanId,
+    } = req.body;
 
     if (!name?.trim() || !role || !password) {
-      throw new HttpError(400, 'name, role and password are required.');
+      throw new HttpError(
+        400,
+        'name, role and password are required.'
+      );
     }
-    if (!VALID_ROLES.includes(role)) throw new HttpError(400, 'Invalid role.');
-    if (role !== 'DRIVER' && !email?.trim()) throw new HttpError(400, 'Email address is required.');
+
+    if (!VALID_ROLES.includes(role)) {
+      throw new HttpError(400, 'Invalid role.');
+    }
+
+    if (role !== 'DRIVER' && !email?.trim()) {
+      throw new HttpError(
+        400,
+        'Email address is required.'
+      );
+    }
 
     const hashedPassword = await bcrypt.hash(password, 10);
 
     const newUser = await prisma.$transaction(async (tx) => {
-      // assignedVanId is unique; checking first gives a clean message instead of a raw P2002.
+      // assignedVanId is unique. Check first to provide
+      // a clear error instead of a raw unique constraint error.
       if (role === 'DRIVER' && vanId) {
-        const holder = await tx.user.findUnique({ where: { assignedVanId: vanId } });
-        if (holder) throw new HttpError(400, `Van is already assigned to driver "${holder.name}".`);
+        const holder = await tx.user.findUnique({
+          where: {
+            assignedVanId: vanId,
+          },
+        });
+
+        if (holder) {
+          throw new HttpError(
+            400,
+            `Van is already assigned to driver "${holder.name}".`
+          );
+        }
       }
 
       return tx.user.create({
         data: {
           name: name.trim(),
           role,
-          email: role !== 'DRIVER' ? email.trim() : null,
-          driverId: role === 'DRIVER' ? driverId : null,
-          assignedVanId: role === 'DRIVER' ? (vanId ?? null) : null,
-          passwordHash: role !== 'DRIVER' ? hashedPassword : null,
-          pinHash: role === 'DRIVER' ? hashedPassword : null,
+
+          email:
+            role !== 'DRIVER'
+              ? email.trim()
+              : null,
+
+          driverId:
+            role === 'DRIVER'
+              ? driverId
+              : null,
+
+          assignedVanId:
+            role === 'DRIVER'
+              ? vanId ?? null
+              : null,
+
+          passwordHash:
+            role !== 'DRIVER'
+              ? hashedPassword
+              : null,
+
+          pinHash:
+            role === 'DRIVER'
+              ? hashedPassword
+              : null,
+
           isActive: true,
         },
         select: SAFE_USER_SELECT,
@@ -152,51 +314,100 @@ export const createUser = async (req, res) => {
       action: 'USER_CREATED',
       targetType: 'User',
       target: newUser.name,
-      details: `Created a ${newUser.role.toLowerCase()} account${newUser.email ? ` (${newUser.email})` : ''}.`,
+      details:
+        `Created a ${newUser.role.toLowerCase()} account` +
+        `${newUser.email ? ` (${newUser.email})` : ''}.`,
     });
 
     return res.status(201).json(newUser);
   } catch (error) {
     return sendError(
-      res, error, 'Create User Error', 'Failed to create user.',
-      'Email, Driver ID, or assigned van is already taken.',
+      res,
+      error,
+      'Create User Error',
+      'Failed to create user.',
+      'Email, Driver ID, or assigned van is already taken.'
     );
   }
 };
 
 export const updateUser = async (req, res) => {
   try {
-    const { id } = req.params;
-    const { name, email, driverId, isActive, vanId } = req.body;
+    const {
+      id,
+    } = req.params;
+
+    const {
+      name,
+      email,
+      driverId,
+      isActive,
+      vanId,
+    } = req.body;
 
     if (isActive === false && id === req.user?.id) {
-      throw new HttpError(400, "You can't disable your own account.");
+      throw new HttpError(
+        400,
+        "You can't disable your own account."
+      );
     }
 
     if (vanId !== undefined && vanId !== null) {
-      const holder = await prisma.user.findUnique({ where: { assignedVanId: vanId } });
+      const holder = await prisma.user.findUnique({
+        where: {
+          assignedVanId: vanId,
+        },
+      });
+
       if (holder && holder.id !== id) {
-        throw new HttpError(400, `Van is already assigned to driver "${holder.name}".`);
+        throw new HttpError(
+          400,
+          `Van is already assigned to driver "${holder.name}".`
+        );
       }
     }
 
     const updatedUser = await prisma.user.update({
-      where: { id },
+      where: {
+        id,
+      },
       data: {
-        ...(name && { name }),
-        ...(email && { email }),
-        ...(driverId && { driverId }),
-        ...(isActive !== undefined && { isActive }),
-        ...(vanId !== undefined && { assignedVanId: vanId }), // vanId: null unassigns
+        ...(name && {
+          name,
+        }),
+
+        ...(email && {
+          email,
+        }),
+
+        ...(driverId && {
+          driverId,
+        }),
+
+        ...(isActive !== undefined && {
+          isActive,
+        }),
+
+        // vanId: null unassigns the van.
+        ...(vanId !== undefined && {
+          assignedVanId: vanId,
+        }),
       },
       select: SAFE_USER_SELECT,
     });
 
     const toggled = typeof isActive === 'boolean';
+
     await writeAudit(req, {
-      action: toggled ? (isActive ? 'USER_ENABLED' : 'USER_DISABLED') : 'USER_UPDATED',
+      action: toggled
+        ? isActive
+          ? 'USER_ENABLED'
+          : 'USER_DISABLED'
+        : 'USER_UPDATED',
+
       targetType: 'User',
       target: updatedUser.name,
+
       details: toggled
         ? `${isActive ? 'Enabled' : 'Disabled'} the ${updatedUser.role.toLowerCase()} account.`
         : 'Updated account details.',
@@ -204,28 +415,67 @@ export const updateUser = async (req, res) => {
 
     return res.status(200).json(updatedUser);
   } catch (error) {
-    return sendError(res, error, 'Update User Error', 'Failed to update user.', 'Email or Driver ID is already taken.');
+    return sendError(
+      res,
+      error,
+      'Update User Error',
+      'Failed to update user.',
+      'Email or Driver ID is already taken.'
+    );
   }
 };
 
 export const deleteUser = async (req, res) => {
   try {
-    const { id } = req.params;
+    const {
+      id,
+    } = req.params;
 
     const target = await prisma.user.findUnique({
-      where: { id },
-      select: { id: true, name: true, role: true },
+      where: {
+        id,
+      },
+      select: {
+        id: true,
+        name: true,
+        role: true,
+      },
     });
-    if (!target) throw new HttpError(404, 'That user no longer exists.');
 
-    if (id === req.user?.id) throw new HttpError(400, "You can't delete your own account.");
-
-    if (target.role === 'ADMIN') {
-      const admins = await prisma.user.count({ where: { role: 'ADMIN' } });
-      if (admins <= 1) throw new HttpError(400, 'This is the last admin account. Create another admin first.');
+    if (!target) {
+      throw new HttpError(
+        404,
+        'That user no longer exists.'
+      );
     }
 
-    await prisma.user.delete({ where: { id } });
+    if (id === req.user?.id) {
+      throw new HttpError(
+        400,
+        "You can't delete your own account."
+      );
+    }
+
+    if (target.role === 'ADMIN') {
+      const admins = await prisma.user.count({
+        where: {
+          role: 'ADMIN',
+        },
+      });
+
+      if (admins <= 1) {
+        throw new HttpError(
+          400,
+          'This is the last admin account. Create another admin first.'
+        );
+      }
+    }
+
+    await prisma.user.delete({
+      where: {
+        id,
+      },
+    });
 
     await writeAudit(req, {
       action: 'USER_DELETED',
@@ -234,26 +484,47 @@ export const deleteUser = async (req, res) => {
       details: `Deleted a ${target.role.toLowerCase()} account.`,
     });
 
-    return res.status(200).json({ message: 'User deleted successfully.' });
+    return res.status(200).json({
+      message: 'User deleted successfully.',
+    });
   } catch (error) {
     return sendError(
-      res, error, 'Delete User Error', 'Failed to delete this user.',
-      'Cannot delete this user. They are tied to existing trips. Disable the account instead.',
+      res,
+      error,
+      'Delete User Error',
+      'Failed to delete this user.',
+      'Cannot delete this user. They are tied to existing trips. Disable the account instead.'
     );
   }
 };
 
-// ─── Fleet & Driver Combined Management ───
+// ─── Fleet & Driver Combined Management ──────────────────────────────────────
 
 export const createVan = async (req, res) => {
   try {
-    const { plateNumber, capacity, status, driverName, driverPin } = req.body;
+    const {
+      plateNumber,
+      capacity,
+      status,
+      driverName,
+      driverPin,
+    } = req.body;
 
     if (driverName && driverPin) {
       const hashedPassword = await bcrypt.hash(driverPin, 10);
 
-      const { van, driver } = await prisma.$transaction(async (tx) => {
-        const newVan = await tx.van.create({ data: { plateNumber, capacity, status } });
+      const {
+        van,
+        driver,
+      } = await prisma.$transaction(async (tx) => {
+        const newVan = await tx.van.create({
+          data: {
+            plateNumber,
+            capacity,
+            status,
+          },
+        });
+
         const newDriver = await tx.user.create({
           data: {
             name: driverName,
@@ -265,7 +536,11 @@ export const createVan = async (req, res) => {
             isActive: true,
           },
         });
-        return { van: newVan, driver: newDriver };
+
+        return {
+          van: newVan,
+          driver: newDriver,
+        };
       });
 
       await writeAudit(req, {
@@ -278,121 +553,301 @@ export const createVan = async (req, res) => {
       return res.status(201).json({
         ...van,
         qrToken: signVanQrToken(van.id),
-        driver: { id: driver.id, name: driver.name, driverId: driver.driverId, role: driver.role, isActive: driver.isActive },
+
+        driver: {
+          id: driver.id,
+          name: driver.name,
+          driverId: driver.driverId,
+          role: driver.role,
+          isActive: driver.isActive,
+        },
       });
     }
 
-    const newVan = await prisma.van.create({ data: { plateNumber, capacity, status } });
-    await writeAudit(req, { action: 'VAN_CREATED', targetType: 'Van', target: newVan.plateNumber, details: 'Registered a van.' });
-    return res.status(201).json({ ...newVan, qrToken: signVanQrToken(newVan.id) });
+    const newVan = await prisma.van.create({
+      data: {
+        plateNumber,
+        capacity,
+        status,
+      },
+    });
+
+    await writeAudit(req, {
+      action: 'VAN_CREATED',
+      targetType: 'Van',
+      target: newVan.plateNumber,
+      details: 'Registered a van.',
+    });
+
+    return res.status(201).json({
+      ...newVan,
+      qrToken: signVanQrToken(newVan.id),
+    });
   } catch (error) {
-    return sendError(res, error, 'Create Van Error', 'Failed to register the van.', 'That plate number is already registered.');
+    return sendError(
+      res,
+      error,
+      'Create Van Error',
+      'Failed to register the van.',
+      'That plate number is already registered.'
+    );
   }
 };
 
 export const updateVan = async (req, res) => {
   try {
-    const { id } = req.params;
-    const { plateNumber, capacity, status } = req.body;
-    const updatedVan = await prisma.van.update({ where: { id }, data: { plateNumber, capacity, status } });
+    const {
+      id,
+    } = req.params;
+
+    const {
+      plateNumber,
+      capacity,
+      status,
+    } = req.body;
+
+    const updatedVan = await prisma.van.update({
+      where: {
+        id,
+      },
+      data: {
+        plateNumber,
+        capacity,
+        status,
+      },
+    });
 
     await writeAudit(req, {
       action: 'VAN_UPDATED',
       targetType: 'Van',
       target: updatedVan.plateNumber,
-      details: `Status ${updatedVan.status}, capacity ${updatedVan.capacity}.`,
+      details:
+        `Status ${updatedVan.status}, capacity ${updatedVan.capacity}.`,
     });
 
     return res.status(200).json(updatedVan);
   } catch (error) {
-    return sendError(res, error, 'Update Van Error', 'Failed to update van.', 'That plate number is already registered.');
+    return sendError(
+      res,
+      error,
+      'Update Van Error',
+      'Failed to update van.',
+      'That plate number is already registered.'
+    );
   }
 };
 
 export const deleteVan = async (req, res) => {
   try {
-    const { id } = req.params;
+    const {
+      id,
+    } = req.params;
 
-    const van = await prisma.van.findUnique({ where: { id }, select: { id: true, plateNumber: true } });
-    if (!van) throw new HttpError(404, 'That van no longer exists.');
+    const van = await prisma.van.findUnique({
+      where: {
+        id,
+      },
+      select: {
+        id: true,
+        plateNumber: true,
+      },
+    });
 
-    await prisma.van.delete({ where: { id } });
+    if (!van) {
+      throw new HttpError(
+        404,
+        'That van no longer exists.'
+      );
+    }
 
-    await writeAudit(req, { action: 'VAN_DELETED', targetType: 'Van', target: van.plateNumber, details: 'Removed the van.' });
+    await prisma.van.delete({
+      where: {
+        id,
+      },
+    });
 
-    return res.status(200).json({ message: 'Van deleted successfully.' });
+    await writeAudit(req, {
+      action: 'VAN_DELETED',
+      targetType: 'Van',
+      target: van.plateNumber,
+      details: 'Removed the van.',
+    });
+
+    return res.status(200).json({
+      message: 'Van deleted successfully.',
+    });
   } catch (error) {
     return sendError(
-      res, error, 'Delete Van Error', 'Failed to delete this van.',
-      'Cannot delete this van. It is assigned to a driver or tied to existing trips.',
+      res,
+      error,
+      'Delete Van Error',
+      'Failed to delete this van.',
+      'Cannot delete this van. It is assigned to a driver or tied to existing trips.'
     );
   }
 };
 
-// ─── Audit Trail ───
+// ─── Audit Trail ─────────────────────────────────────────────────────────────
 //
 // GET /admin/audit-logs
 //   ?search=   matches actor, action, target type, target or details
 //   &action=   exact action, e.g. USER_CREATED
 //   &from=&to= ISO timestamps
 //   &cursor=   id of the last row of the previous page
-//   &limit=    default 50, max 5000 (the CSV export uses the max)
+//   &limit=    default 50, max 5000
 //
-// Returns { logs, nextCursor, total, actions }. `total` and `actions` are only
-// computed on the first page (no cursor).
+// Returns { logs, nextCursor, total, actions }.
+// total and actions are only computed on the first page.
 
 export const getAuditLogs = async (req, res) => {
   try {
-    const { search, action, from, to, cursor } = req.query;
-    const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || AUDIT_DEFAULT_LIMIT, 1), AUDIT_MAX_LIMIT);
+    const {
+      search,
+      action,
+      from,
+      to,
+      cursor,
+    } = req.query;
+
+    const limit = Math.min(
+      Math.max(
+        parseInt(req.query.limit, 10) || AUDIT_DEFAULT_LIMIT,
+        1
+      ),
+      AUDIT_MAX_LIMIT
+    );
 
     const where = {};
-    if (action) where.action = String(action);
+
+    if (action) {
+      where.action = String(action);
+    }
 
     const range = {};
-    const fromDate = from ? new Date(String(from)) : null;
-    const toDate = to ? new Date(String(to)) : null;
-    if (fromDate && !Number.isNaN(fromDate.getTime())) range.gte = fromDate;
-    if (toDate && !Number.isNaN(toDate.getTime())) range.lte = toDate;
-    if (Object.keys(range).length > 0) where.timestamp = range;
 
-    const q = typeof search === 'string' ? search.trim() : '';
+    const fromDate = from
+      ? new Date(String(from))
+      : null;
+
+    const toDate = to
+      ? new Date(String(to))
+      : null;
+
+    if (fromDate && !Number.isNaN(fromDate.getTime())) {
+      range.gte = fromDate;
+    }
+
+    if (toDate && !Number.isNaN(toDate.getTime())) {
+      range.lte = toDate;
+    }
+
+    if (Object.keys(range).length > 0) {
+      where.timestamp = range;
+    }
+
+    const q = typeof search === 'string'
+      ? search.trim()
+      : '';
+
     if (q) {
-      where.OR = ['actorName', 'action', 'targetType', 'target', 'details'].map((field) => ({
-        [field]: { contains: q, mode: 'insensitive' },
+      where.OR = [
+        'actorName',
+        'action',
+        'targetType',
+        'target',
+        'details',
+      ].map((field) => ({
+        [field]: {
+          contains: q,
+          mode: 'insensitive',
+        },
       }));
     }
 
     const isFirstPage = !cursor;
 
-    const [rows, total, actionRows] = await Promise.all([
+    const [
+      rows,
+      total,
+      actionRows,
+    ] = await Promise.all([
       prisma.auditLog.findMany({
         where,
-        orderBy: [{ timestamp: 'desc' }, { id: 'desc' }],
+        orderBy: [
+          {
+            timestamp: 'desc',
+          },
+          {
+            id: 'desc',
+          },
+        ],
         take: limit + 1,
-        ...(cursor ? { cursor: { id: String(cursor) }, skip: 1 } : {}),
+
+        ...(cursor
+          ? {
+              cursor: {
+                id: String(cursor),
+              },
+              skip: 1,
+            }
+          : {}),
       }),
-      isFirstPage ? prisma.auditLog.count({ where }) : Promise.resolve(null),
+
       isFirstPage
-        ? prisma.auditLog.findMany({ distinct: ['action'], select: { action: true }, orderBy: { action: 'asc' } })
+        ? prisma.auditLog.count({
+            where,
+          })
+        : Promise.resolve(null),
+
+      isFirstPage
+        ? prisma.auditLog.findMany({
+            distinct: ['action'],
+            select: {
+              action: true,
+            },
+            orderBy: {
+              action: 'asc',
+            },
+          })
         : Promise.resolve(null),
     ]);
 
     const hasMore = rows.length > limit;
-    const logs = hasMore ? rows.slice(0, limit) : rows;
+
+    const logs = hasMore
+      ? rows.slice(0, limit)
+      : rows;
 
     return res.status(200).json({
       logs,
-      nextCursor: hasMore ? logs[logs.length - 1].id : null,
-      ...(total !== null ? { total } : {}),
-      ...(actionRows ? { actions: actionRows.map((r) => r.action) } : {}),
+
+      nextCursor: hasMore
+        ? logs[logs.length - 1].id
+        : null,
+
+      ...(total !== null
+        ? {
+            total,
+          }
+        : {}),
+
+      ...(actionRows
+        ? {
+            actions: actionRows.map((row) => row.action),
+          }
+        : {}),
     });
   } catch (error) {
-    return sendError(res, error, 'Get Audit Logs Error', 'Failed to load audit logs.');
+    return sendError(
+      res,
+      error,
+      'Get Audit Logs Error',
+      'Failed to load audit logs.'
+    );
   }
 };
 
-// ─── Driver applications ───
+// ─── Driver Applications ─────────────────────────────────────────────────────
 
 export const getPendingDrivers = async (req, res) => {
   try {
@@ -401,6 +856,7 @@ export const getPendingDrivers = async (req, res) => {
         role: 'DRIVER',
         approvalStatus: 'PENDING',
       },
+
       select: {
         id: true,
         name: true,
@@ -435,6 +891,7 @@ export const getPendingDrivers = async (req, res) => {
           },
         },
       },
+
       orderBy: {
         createdAt: 'asc',
       },
@@ -446,14 +903,16 @@ export const getPendingDrivers = async (req, res) => {
       res,
       error,
       'Get Pending Drivers Error',
-      'Failed to load pending driver applications.',
+      'Failed to load pending driver applications.'
     );
   }
 };
 
 export const approveDriver = async (req, res) => {
   try {
-    const { cooperativeId } = req.body;
+    const {
+      cooperativeId,
+    } = req.body;
 
     if (
       typeof cooperativeId !== 'string' ||
@@ -461,7 +920,7 @@ export const approveDriver = async (req, res) => {
     ) {
       throw new HttpError(
         400,
-        'Select the cooperative that will be assigned to this driver.',
+        'Select the cooperative that will be assigned to this driver.'
       );
     }
 
@@ -470,6 +929,7 @@ export const approveDriver = async (req, res) => {
         where: {
           id: req.params.id,
         },
+
         select: {
           id: true,
           name: true,
@@ -482,27 +942,30 @@ export const approveDriver = async (req, res) => {
       });
 
       if (!driver || driver.role !== 'DRIVER') {
-        throw new HttpError(404, 'Driver not found.');
+        throw new HttpError(
+          404,
+          'Driver not found.'
+        );
       }
 
       if (driver.approvalStatus !== 'PENDING') {
         throw new HttpError(
           400,
-          'This driver application has already been processed.',
+          'This driver application has already been processed.'
         );
       }
 
       if (!driver.assignedVanId) {
         throw new HttpError(
           400,
-          'This driver has no registered van assigned.',
+          'This driver has no registered van assigned.'
         );
       }
 
       if (!driver.requestedMunicipalityId) {
         throw new HttpError(
           400,
-          'The driver has no requested municipality. Review the application first.',
+          'The driver has no requested municipality. Review the application first.'
         );
       }
 
@@ -510,12 +973,14 @@ export const approveDriver = async (req, res) => {
         where: {
           id: cooperativeId.trim(),
           isActive: true,
+
           municipalities: {
             some: {
               municipalityId: driver.requestedMunicipalityId,
             },
           },
         },
+
         select: {
           id: true,
           name: true,
@@ -525,7 +990,7 @@ export const approveDriver = async (req, res) => {
       if (!cooperative) {
         throw new HttpError(
           400,
-          'The selected cooperative is inactive or does not serve the driver’s requested municipality.',
+          'The selected cooperative is inactive or does not serve the driver’s requested municipality.'
         );
       }
 
@@ -533,6 +998,7 @@ export const approveDriver = async (req, res) => {
         where: {
           id: driver.assignedVanId,
         },
+
         select: {
           id: true,
           plateNumber: true,
@@ -542,7 +1008,7 @@ export const approveDriver = async (req, res) => {
       if (!van) {
         throw new HttpError(
           400,
-          'The driver’s registered van could not be found.',
+          'The driver’s registered van could not be found.'
         );
       }
 
@@ -551,6 +1017,7 @@ export const approveDriver = async (req, res) => {
         where: {
           id: van.id,
         },
+
         data: {
           cooperativeId: cooperative.id,
         },
@@ -561,11 +1028,13 @@ export const approveDriver = async (req, res) => {
         where: {
           id: driver.id,
         },
+
         data: {
           approvalStatus: 'APPROVED',
           rejectionReason: null,
           isActive: true,
         },
+
         select: {
           id: true,
           name: true,
@@ -586,6 +1055,7 @@ export const approveDriver = async (req, res) => {
       action: 'DRIVER_APPROVED',
       targetType: 'Driver',
       target: result.driver.name,
+
       details:
         `Approved driver application and assigned van ${result.van.plateNumber} ` +
         `to cooperative ${result.cooperative.name}.`,
@@ -593,7 +1063,10 @@ export const approveDriver = async (req, res) => {
 
     return res.status(200).json({
       success: true,
-      message: `${result.driver.name} approved and assigned to ${result.cooperative.name}.`,
+
+      message:
+        `${result.driver.name} approved and assigned to ${result.cooperative.name}.`,
+
       driver: result.driver,
       van: result.van,
       cooperative: result.cooperative,
@@ -603,39 +1076,68 @@ export const approveDriver = async (req, res) => {
       res,
       error,
       'Approve Driver Error',
-      'Failed to approve driver.',
+      'Failed to approve driver.'
     );
   }
 };
 
 export const rejectDriver = async (req, res) => {
   try {
-    const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim() : '';
+    const reason =
+      typeof req.body?.reason === 'string'
+        ? req.body.reason.trim()
+        : '';
 
     const result = await prisma.$transaction(async (tx) => {
       const driver = await tx.user.findUnique({
-        where: { id: req.params.id },
-        select: { id: true, name: true, driverId: true, assignedVanId: true },
-      });
-      if (!driver) throw new HttpError(404, 'Driver not found.');
+        where: {
+          id: req.params.id,
+        },
 
-      // Detach the van first: User.assignedVanId points at it, so deleting
-      // the van while it is still referenced would violate the foreign key.
+        select: {
+          id: true,
+          name: true,
+          driverId: true,
+          assignedVanId: true,
+        },
+      });
+
+      if (!driver) {
+        throw new HttpError(
+          404,
+          'Driver not found.'
+        );
+      }
+
+      // Detach the van first: User.assignedVanId points to it.
       const updated = await tx.user.update({
-        where: { id: driver.id },
+        where: {
+          id: driver.id,
+        },
+
         data: {
           approvalStatus: 'REJECTED',
           isActive: false,
           rejectionReason: reason || null,
           assignedVanId: null,
         },
-        select: { id: true, name: true, driverId: true, approvalStatus: true },
+
+        select: {
+          id: true,
+          name: true,
+          driverId: true,
+          approvalStatus: true,
+        },
       });
 
-      // The van was created only for this application; with no driver
-      // attached it has no purpose, so remove it.
+      // The van was created only for this application.
+      // With no driver attached, remove it.
       if (driver.assignedVanId) {
-        await tx.van.delete({ where: { id: driver.assignedVanId } });
+        await tx.van.delete({
+          where: {
+            id: driver.assignedVanId,
+          },
+        });
       }
 
       return updated;
@@ -645,99 +1147,199 @@ export const rejectDriver = async (req, res) => {
       action: 'DRIVER_REJECTED',
       targetType: 'Driver',
       target: result.name,
-      details: reason ? `Rejected application. Reason: ${reason}` : 'Rejected application.',
+
+      details: reason
+        ? `Rejected application. Reason: ${reason}`
+        : 'Rejected application.',
     });
 
-    return res.status(200).json({ message: `${result.name} rejected.`, driver: result });
+    return res.status(200).json({
+      message: `${result.name} rejected.`,
+      driver: result,
+    });
   } catch (error) {
-    return sendError(res, error, 'Reject Driver Error', 'Failed to reject driver.');
+    return sendError(
+      res,
+      error,
+      'Reject Driver Error',
+      'Failed to reject driver.'
+    );
   }
 };
 
+// ─── Cooperative Management ──────────────────────────────────────────────────
 
-// ─── Cooperative Management ───
+// Shared municipality relation include for cooperative queries.
+const cooperativeInclude = {
+  municipalities: {
+    include: {
+      municipality: {
+        select: {
+          id: true,
+          name: true,
+        },
+      },
+    },
+  },
+};
+
+// Format cooperative data consistently for the frontend.
+function formatCooperative(cooperative) {
+  return {
+    id: cooperative.id,
+    name: cooperative.name,
+    acronym: cooperative.acronym ?? '',
+    registeredBase: cooperative.registeredBase ?? '',
+    isActive: cooperative.isActive,
+    createdAt: cooperative.createdAt,
+
+    municipalities: (cooperative.municipalities ?? []).map((item) => ({
+      id: item.municipality.id,
+      name: item.municipality.name,
+    })),
+  };
+}
+
+// GET /api/admin/municipalities
+//
+// Returns the municipalities for the cooperative management picker.
+export const getMunicipalities = async (req, res) => {
+  try {
+    const municipalities = await prisma.municipality.findMany({
+      orderBy: {
+        name: 'asc',
+      },
+
+      select: {
+        id: true,
+        name: true,
+        province: true,
+      },
+    });
+
+    return res.status(200).json({
+      success: true,
+      municipalities,
+    });
+  } catch (error) {
+    return sendError(
+      res,
+      error,
+      'Get Municipalities Error',
+      'Failed to load municipalities.'
+    );
+  }
+};
 
 // GET /api/admin/cooperatives
-export async function getCooperatives(req, res) {
+//
+// Returns all cooperatives with their acronym, registered base,
+// active status, and served municipalities.
+export const getCooperatives = async (req, res) => {
   try {
     const rows = await prisma.cooperative.findMany({
       orderBy: {
         name: 'asc',
       },
-      include: {
-        municipalities: {
-          include: {
-            municipality: {
-              select: {
-                id: true,
-                name: true,
-              },
-            },
-          },
-        },
-      },
+
+      include: cooperativeInclude,
     });
 
-    return res.json({
+    return res.status(200).json({
       success: true,
-      cooperatives: rows.map((cooperative) => ({
-        id: cooperative.id,
-        name: cooperative.name,
-        acronym: cooperative.acronym ?? null,
-        registeredBase: cooperative.registeredBase ?? null,
-        isActive: cooperative.isActive,
-        municipalities: cooperative.municipalities.map((link) => ({
-          id: link.municipality.id,
-          name: link.municipality.name,
-        })),
-      })),
+      cooperatives: rows.map(formatCooperative),
     });
   } catch (error) {
-    return sendError(res, error);
+    return sendError(
+      res,
+      error,
+      'Get Cooperatives Error',
+      'Failed to load cooperatives.'
+    );
   }
-}
+};
 
 // POST /api/admin/cooperatives
+//
+// Creates a cooperative and its municipality coverage.
 export const createCooperative = async (req, res) => {
   try {
     const name =
-      typeof req.body.name === 'string' ? req.body.name.trim() : '';
+      typeof req.body?.name === 'string'
+        ? req.body.name.trim()
+        : '';
 
-    const municipalityIds = req.body.municipalityIds;
+    const acronym =
+      typeof req.body?.acronym === 'string'
+        ? req.body.acronym.trim()
+        : '';
 
-    if (!name || name.length < 2 || name.length > 100) {
+    const registeredBase =
+      typeof req.body?.registeredBase === 'string'
+        ? req.body.registeredBase.trim()
+        : '';
+
+    const municipalityIds = req.body?.municipalityIds;
+
+    // Validate cooperative name.
+    if (name.length < 2 || name.length > 100) {
       throw new HttpError(
         400,
         'Cooperative name must be between 2 and 100 characters.'
       );
     }
 
-    if (
-      !Array.isArray(municipalityIds) ||
-      municipalityIds.length === 0
-    ) {
+    // Validate optional acronym.
+    if (acronym.length > 40) {
+      throw new HttpError(
+        400,
+        'Acronym must not exceed 40 characters.'
+      );
+    }
+
+    // Validate optional registered base.
+    if (registeredBase.length > 200) {
+      throw new HttpError(
+        400,
+        'Registered base must not exceed 200 characters.'
+      );
+    }
+
+    // Every cooperative must serve at least one municipality.
+    if (!Array.isArray(municipalityIds) || municipalityIds.length === 0) {
       throw new HttpError(
         400,
         'Select at least one municipality.'
       );
     }
 
-    const uniqueMunicipalityIds = [...new Set(municipalityIds)];
+    const uniqueMunicipalityIds = [
+      ...new Set(
+        municipalityIds.map((id) =>
+          typeof id === 'string' ? id.trim() : id
+        )
+      ),
+    ];
 
     if (
       uniqueMunicipalityIds.some(
-        (id) => typeof id !== 'string' || !id.trim()
+        (id) => typeof id !== 'string' || !id
       )
     ) {
-      throw new HttpError(400, 'Invalid municipality selection.');
+      throw new HttpError(
+        400,
+        'Invalid municipality selection.'
+      );
     }
 
+    // Confirm that all selected municipalities exist.
     const existingMunicipalities = await prisma.municipality.findMany({
       where: {
         id: {
           in: uniqueMunicipalityIds,
         },
       },
+
       select: {
         id: true,
       },
@@ -753,7 +1355,10 @@ export const createCooperative = async (req, res) => {
     const cooperative = await prisma.cooperative.create({
       data: {
         name,
+        acronym: acronym || null,
+        registeredBase: registeredBase || null,
         isActive: true,
+
         municipalities: {
           create: uniqueMunicipalityIds.map((municipalityId) => ({
             municipality: {
@@ -764,39 +1369,24 @@ export const createCooperative = async (req, res) => {
           })),
         },
       },
-      include: {
-        municipalities: {
-          include: {
-            municipality: {
-              select: {
-                id: true,
-                name: true,
-              },
-            },
-          },
-        },
-      },
+
+      include: cooperativeInclude,
     });
 
     await writeAudit(req, {
       action: 'COOPERATIVE_CREATED',
       targetType: 'Cooperative',
       target: cooperative.name,
-      details: `Created cooperative serving ${uniqueMunicipalityIds.length} municipality/municipalities.`,
+
+      details:
+        `Created cooperative${acronym ? ` (${acronym})` : ''} ` +
+        `serving ${uniqueMunicipalityIds.length} municipality/municipalities.`,
     });
 
     return res.status(201).json({
       success: true,
       message: 'Cooperative created successfully.',
-      cooperative: {
-        id: cooperative.id,
-        name: cooperative.name,
-        isActive: cooperative.isActive,
-        createdAt: cooperative.createdAt,
-        municipalities: cooperative.municipalities.map(
-          (item) => item.municipality
-        ),
-      },
+      cooperative: formatCooperative(cooperative),
     });
   } catch (error) {
     return sendError(
@@ -804,28 +1394,55 @@ export const createCooperative = async (req, res) => {
       error,
       'Create Cooperative Error',
       'Failed to create cooperative.',
-      'A cooperative with that name already exists.'
+      'The cooperative name or acronym is already in use.'
     );
   }
 };
 
 // PATCH /api/admin/cooperatives/:id
-// Supports editing the name, municipality coverage, or active status.
+//
+// Supports editing:
+// - Cooperative name
+// - Acronym
+// - Registered base
+// - Municipality coverage
+// - Active/inactive status
 export const updateCooperative = async (req, res) => {
   try {
-    const { id } = req.params;
-    const { name, municipalityIds, isActive } = req.body;
-    const existingCooperative = await prisma.cooperative.findUnique({
-  where: { id },
-  select: { id: true },
-});
+    const {
+      id,
+    } = req.params;
 
-if (!existingCooperative) {
-  throw new HttpError(404, 'Cooperative not found.');
-}
+    const {
+      name,
+      acronym,
+      registeredBase,
+      municipalityIds,
+      isActive,
+    } = req.body ?? {};
+
+    // Confirm the cooperative exists before updating it.
+    const existingCooperative = await prisma.cooperative.findUnique({
+      where: {
+        id,
+      },
+
+      select: {
+        id: true,
+        name: true,
+      },
+    });
+
+    if (!existingCooperative) {
+      throw new HttpError(
+        404,
+        'Cooperative not found.'
+      );
+    }
 
     const data = {};
 
+    // Update cooperative name when supplied.
     if (name !== undefined) {
       if (
         typeof name !== 'string' ||
@@ -841,9 +1458,45 @@ if (!existingCooperative) {
       data.name = name.trim();
     }
 
+    // Update acronym when supplied.
+    // An empty string clears the optional acronym.
+    if (acronym !== undefined) {
+      if (
+        typeof acronym !== 'string' ||
+        acronym.trim().length > 40
+      ) {
+        throw new HttpError(
+          400,
+          'Acronym must be a text value of no more than 40 characters.'
+        );
+      }
+
+      data.acronym = acronym.trim() || null;
+    }
+
+    // Update registered base when supplied.
+    // An empty string clears the optional registered base.
+    if (registeredBase !== undefined) {
+      if (
+        typeof registeredBase !== 'string' ||
+        registeredBase.trim().length > 200
+      ) {
+        throw new HttpError(
+          400,
+          'Registered base must be a text value of no more than 200 characters.'
+        );
+      }
+
+      data.registeredBase = registeredBase.trim() || null;
+    }
+
+    // Update active/inactive status when supplied.
     if (isActive !== undefined) {
       if (typeof isActive !== 'boolean') {
-        throw new HttpError(400, 'isActive must be true or false.');
+        throw new HttpError(
+          400,
+          'isActive must be true or false.'
+        );
       }
 
       data.isActive = isActive;
@@ -851,6 +1504,7 @@ if (!existingCooperative) {
 
     let uniqueMunicipalityIds;
 
+    // Validate municipality changes when supplied.
     if (municipalityIds !== undefined) {
       if (
         !Array.isArray(municipalityIds) ||
@@ -862,16 +1516,27 @@ if (!existingCooperative) {
         );
       }
 
-      uniqueMunicipalityIds = [...new Set(municipalityIds)];
+      uniqueMunicipalityIds = [
+        ...new Set(
+          municipalityIds.map((municipalityId) =>
+            typeof municipalityId === 'string'
+              ? municipalityId.trim()
+              : municipalityId
+          )
+        ),
+      ];
 
       if (
         uniqueMunicipalityIds.some(
           (municipalityId) =>
             typeof municipalityId !== 'string' ||
-            !municipalityId.trim()
+            !municipalityId
         )
       ) {
-        throw new HttpError(400, 'Invalid municipality selection.');
+        throw new HttpError(
+          400,
+          'Invalid municipality selection.'
+        );
       }
 
       const existingMunicipalities = await prisma.municipality.findMany({
@@ -880,6 +1545,7 @@ if (!existingCooperative) {
             in: uniqueMunicipalityIds,
           },
         },
+
         select: {
           id: true,
         },
@@ -895,21 +1561,29 @@ if (!existingCooperative) {
       }
     }
 
+    // Make sure the request contains something to update.
     if (
       Object.keys(data).length === 0 &&
       uniqueMunicipalityIds === undefined
     ) {
-      throw new HttpError(400, 'No changes were provided.');
+      throw new HttpError(
+        400,
+        'No changes were provided.'
+      );
     }
 
+    // Save cooperative details and municipality coverage
+    // together so partial updates cannot leave inconsistent data.
     const cooperative = await prisma.$transaction(async (tx) => {
       if (uniqueMunicipalityIds !== undefined) {
+        // Remove existing municipality links.
         await tx.cooperativeMunicipality.deleteMany({
           where: {
             cooperativeId: id,
           },
         });
 
+        // Insert the new municipality links.
         await tx.cooperativeMunicipality.createMany({
           data: uniqueMunicipalityIds.map((municipalityId) => ({
             cooperativeId: id,
@@ -918,23 +1592,15 @@ if (!existingCooperative) {
         });
       }
 
+      // Update cooperative fields.
       return tx.cooperative.update({
         where: {
           id,
         },
+
         data,
-        include: {
-          municipalities: {
-            include: {
-              municipality: {
-                select: {
-                  id: true,
-                  name: true,
-                },
-              },
-            },
-          },
-        },
+
+        include: cooperativeInclude,
       });
     });
 
@@ -942,21 +1608,14 @@ if (!existingCooperative) {
       action: 'COOPERATIVE_UPDATED',
       targetType: 'Cooperative',
       target: cooperative.name,
-      details: 'Updated cooperative details and/or municipality coverage.',
+      details:
+        'Updated cooperative name, acronym, registered base, active status and/or municipality coverage.',
     });
 
     return res.status(200).json({
       success: true,
       message: 'Cooperative updated successfully.',
-      cooperative: {
-        id: cooperative.id,
-        name: cooperative.name,
-        isActive: cooperative.isActive,
-        createdAt: cooperative.createdAt,
-        municipalities: cooperative.municipalities.map(
-          (item) => item.municipality
-        ),
-      },
+      cooperative: formatCooperative(cooperative),
     });
   } catch (error) {
     return sendError(
@@ -964,7 +1623,7 @@ if (!existingCooperative) {
       error,
       'Update Cooperative Error',
       'Failed to update cooperative.',
-      'A cooperative with that name already exists.'
+      'The cooperative name or acronym is already in use.'
     );
   }
 };
