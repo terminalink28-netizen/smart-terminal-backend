@@ -13,28 +13,31 @@ const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL });
 const adapter = new PrismaPg(pool);
 const prisma = new PrismaClient({ adapter });
 
+// A permanent QR identifies a VAN, not a particular trip. Therefore one van
+// (and its assigned driver) may have only one unfinished trip at a time.
+const ACTIVE_STATUSES = [
+  'SCHEDULED',
+  'BOARDING',
+  'DEPARTING',
+  'DEPARTED',
+  'ARRIVING',
+  'QUEUED', // legacy records only
+  'DELAYED',
+];
+
 const VALID_TRANSITIONS = {
   BOARDING: ['DEPARTING', 'DELAYED', 'CANCELLED'],
   DEPARTING: ['DEPARTED', 'DELAYED', 'CANCELLED'],
   DEPARTED: ['DELAYED', 'COMPLETED'],
   ARRIVING: ['DELAYED', 'COMPLETED'], // legacy records only
-  QUEUED: [], // legacy records are automatically converted to BOARDING
+  QUEUED: [], // legacy records are converted by the dispatcher terminal view
   DELAYED: ['BOARDING', 'DEPARTING', 'DEPARTED', 'COMPLETED', 'CANCELLED'],
+  SCHEDULED: ['BOARDING', 'CANCELLED'],
   COMPLETED: [],
   CANCELLED: [],
 };
 
-const ACTIVE_STATUSES = [
-  'BOARDING',
-  'DEPARTING',
-  'DEPARTED',
-  'ARRIVING',
-  'QUEUED',
-  'DELAYED',
-];
-
 const CHECK_IN_STATUSES = ['DEPARTED', 'ARRIVING'];
-const TERMINAL_SLOT_STATUSES = ['BOARDING', 'DEPARTING', 'DELAYED'];
 const TERMINAL_LIST_STATUSES = [
   'BOARDING',
   'DEPARTING',
@@ -67,11 +70,29 @@ const TERMINAL_TRIP_INCLUDE = {
 
 const MAX_TRIPS_PER_FIX = 10;
 const MAX_BATCH_FIXES = 50;
+const HOME_TERMINAL_NAME =
+  'Provincial Integrated Transport Terminal and Business Complex';
 
 class HttpError extends Error {
   constructor(statusCode, message) {
     super(message);
     this.statusCode = statusCode;
+  }
+}
+
+function roleOf(req) {
+  return String(req.user?.role ?? '').toUpperCase();
+}
+
+function assertDriver(req) {
+  if (roleOf(req) !== 'DRIVER') {
+    throw new HttpError(403, 'Only the assigned driver may perform this action.');
+  }
+}
+
+function assertDispatcher(req) {
+  if (!['ADMIN', 'DISPATCHER'].includes(roleOf(req))) {
+    throw new HttpError(403, 'Only a dispatcher or admin may perform this action.');
   }
 }
 
@@ -90,10 +111,7 @@ function withVanQrToken(trip) {
 function emitFleetEvent(event, payload) {
   try {
     const io = getIo();
-
-    if (io) {
-      io.emit(event, payload);
-    }
+    if (io) io.emit(event, payload);
   } catch (error) {
     console.error(`[socket emit:${event}]`, error);
   }
@@ -106,31 +124,16 @@ function handleError(
   fallbackMessage = 'Internal server error.',
 ) {
   if (error instanceof HttpError) {
-    return res.status(error.statusCode).json({
-      error: error.message,
-    });
+    return res.status(error.statusCode).json({ error: error.message });
   }
 
   console.error(`[${context}]`, error);
-
-  return res.status(500).json({
-    error: fallbackMessage,
-  });
-}
-
-function assertDispatcher(req) {
-  if (!['ADMIN', 'DISPATCHER'].includes(req.user?.role)) {
-    throw new HttpError(
-      403,
-      'Only a dispatcher or admin may scan terminal QR codes.',
-    );
-  }
+  return res.status(500).json({ error: fallbackMessage });
 }
 
 function broadcastStartTracking(trip) {
   try {
     const io = getIo();
-
     if (!io || !trip?.driverId) return;
 
     io.to(`driver:${trip.driverId}`).emit('start_tracking', {
@@ -146,20 +149,14 @@ function broadcastStartTracking(trip) {
 function broadcastStopTracking(tripId, driverId) {
   try {
     const io = getIo();
-
     if (!io || !driverId) return;
 
-    io.to(`driver:${driverId}`).emit('stop_tracking', {
-      tripId,
-    });
+    io.to(`driver:${driverId}`).emit('stop_tracking', { tripId });
   } catch (error) {
     console.error('[broadcastStopTracking]', error);
   }
 }
 
-// Advisory locks serialize same-driver starts and same-van QR scans.
-// There is intentionally no cooperative queue lock because return vans
-// no longer wait for one another before boarding.
 async function acquireAdvisoryLock(tx, key) {
   await tx.$queryRaw`
     SELECT pg_advisory_xact_lock(hashtext(${String(key)}))
@@ -174,58 +171,54 @@ async function lockVan(tx, vanId) {
   await acquireAdvisoryLock(tx, `van:${vanId}`);
 }
 
-async function assertNoDuplicateActiveTrip(tx, driverId, route) {
-  const duplicate = await tx.trip.findFirst({
+// Called only after both driver and van advisory locks are held.
+async function assertNoActiveTripForDriverOrVan(
+  tx,
+  { driverId, vanId, excludeTripId = null },
+) {
+  const conflict = await tx.trip.findFirst({
     where: {
-      driverId,
-      status: {
-        in: ACTIVE_STATUSES,
-      },
-      route: {
-        OR: [
-          {
-            id: route.id,
-          },
-          {
-            origin: {
-              equals: route.origin,
-              mode: 'insensitive',
-            },
-          },
-        ],
-      },
+      status: { in: ACTIVE_STATUSES },
+      ...(excludeTripId ? { id: { not: excludeTripId } } : {}),
+      OR: [
+        { driverId },
+        { vanId },
+      ],
+    },
+    include: {
+      van: { select: { plateNumber: true } },
+      route: { select: { origin: true, name: true } },
     },
   });
 
-  if (duplicate) {
+  if (!conflict) return;
+
+  if (conflict.vanId === vanId) {
     throw new HttpError(
-      400,
-      `You already have an active trip from ${route.origin}. Finish it first, or start one from a different municipality.`,
+      409,
+      `Van ${conflict.van?.plateNumber ?? vanId} already has an unfinished trip. Complete or cancel that trip before starting another one.`,
     );
   }
+
+  throw new HttpError(
+    409,
+    'This driver already has an unfinished trip. Complete or cancel it before starting another one.',
+  );
 }
 
 async function releaseVanIfFree(tx, vanId, finishedTripId) {
   const stillActive = await tx.trip.count({
     where: {
       vanId,
-      id: {
-        not: finishedTripId,
-      },
-      status: {
-        in: ACTIVE_STATUSES,
-      },
+      id: { not: finishedTripId },
+      status: { in: ACTIVE_STATUSES },
     },
   });
 
   if (stillActive === 0) {
     await tx.van.update({
-      where: {
-        id: vanId,
-      },
-      data: {
-        status: 'IDLE',
-      },
+      where: { id: vanId },
+      data: { status: 'IDLE' },
     });
   }
 }
@@ -243,17 +236,13 @@ function queueEntryTime(trip) {
 }
 
 /*
- * Compatibility helper for trips created under the old FIFO terminal system.
- *
- * Old return trips with status QUEUED are changed to BOARDING. They are not
- * made to wait for another van to depart. Their old QueueEntry records are
- * left in place for historical reference, but are no longer used to control
- * boarding.
- *
- * This helper is called from the terminal and public live-trip endpoints.
+ * One-time compatibility conversion for old FIFO records.
+ * It is deliberately called only by the authenticated dispatcher terminal
+ * endpoint, never by the public live-trips endpoint. Legacy QueueEntry rows
+ * are retained as history; they do not control current boarding order.
  */
-async function activateLegacyQueuedReturns(tx, recordedById = null) {
-  const legacyQueuedTrips = await tx.trip.findMany({
+async function activateLegacyQueuedReturns(tx, recordedById) {
+  const legacyTrips = await tx.trip.findMany({
     where: {
       direction: 'RETURN',
       status: 'QUEUED',
@@ -264,63 +253,56 @@ async function activateLegacyQueuedReturns(tx, recordedById = null) {
       van: {
         select: {
           cooperativeId: true,
+          capacity: true,
         },
       },
     },
   });
 
-  const activatedTrips = [];
+  const activated = [];
 
-  for (const queuedTrip of legacyQueuedTrips) {
+  for (const legacyTrip of legacyTrips) {
     const cooperativeId =
-      queuedTrip.queueCooperativeId ??
-      queuedTrip.van?.cooperativeId ??
+      legacyTrip.queueCooperativeId ??
+      legacyTrip.van?.cooperativeId ??
       null;
 
-    const updateResult = await tx.trip.updateMany({
+    const capacity = Number(legacyTrip.van?.capacity);
+
+    const updated = await tx.trip.updateMany({
       where: {
-        id: queuedTrip.id,
+        id: legacyTrip.id,
         direction: 'RETURN',
         status: 'QUEUED',
       },
       data: {
         status: 'BOARDING',
-        ...(cooperativeId
-          ? {
-              queueCooperativeId: cooperativeId,
-            }
+        ...(cooperativeId ? { queueCooperativeId: cooperativeId } : {}),
+        ...(Number.isInteger(capacity) && capacity > 0
+          ? { availableSeats: capacity, totalSeats: capacity }
           : {}),
       },
     });
 
-    // Another request may already have changed this trip.
-    if (updateResult.count === 0) continue;
+    if (updated.count === 0) continue;
 
     await tx.tripStatusHistory.create({
       data: {
-        tripId: queuedTrip.id,
+        tripId: legacyTrip.id,
         status: 'BOARDING',
-        ...(recordedById
-          ? {
-              recordedById,
-            }
-          : {}),
+        recordedById,
       },
     });
 
-    const activatedTrip = await tx.trip.findUnique({
-      where: {
-        id: queuedTrip.id,
-      },
+    const fullTrip = await tx.trip.findUnique({
+      where: { id: legacyTrip.id },
       include: TRIP_INCLUDE,
     });
 
-    if (activatedTrip) {
-      activatedTrips.push(activatedTrip);
-    }
+    if (fullTrip) activated.push(fullTrip);
   }
 
-  return activatedTrips;
+  return activated;
 }
 
 function broadcastActivatedLegacyTrips(trips) {
@@ -330,56 +312,49 @@ function broadcastActivatedLegacyTrips(trips) {
       status: trip.status,
       trip,
     });
+
+    emitFleetEvent('seat_update_broadcast', {
+      tripId: trip.id,
+      availableSeats: trip.availableSeats,
+      totalSeats: trip.totalSeats,
+    });
   }
 }
 
 // ─── Dispatcher terminal view ────────────────────────────────────────────────
 export const getTerminalVans = async (req, res) => {
   try {
+    assertDispatcher(req);
+
     const result = await prisma.$transaction(async (tx) => {
-      // Convert any remaining old FIFO queue records to BOARDING.
       const activatedTrips = await activateLegacyQueuedReturns(
         tx,
-        req.user?.id ?? null,
+        req.user.id,
       );
 
       const [terminalTrips, cooperatives] = await Promise.all([
         tx.trip.findMany({
           where: {
             direction: 'RETURN',
-            status: {
-              in: TERMINAL_LIST_STATUSES,
-            },
+            status: { in: TERMINAL_LIST_STATUSES },
           },
           include: TERMINAL_TRIP_INCLUDE,
           orderBy: [
-            {
-              actualArrival: 'asc',
-            },
-            {
-              scheduledTime: 'asc',
-            },
+            { actualArrival: 'asc' },
+            { scheduledTime: 'asc' },
           ],
         }),
-
         tx.cooperative.findMany({
-          orderBy: {
-            name: 'asc',
-          },
+          orderBy: { name: 'asc' },
         }),
       ]);
 
-      return {
-        terminalTrips,
-        cooperatives,
-        activatedTrips,
-      };
+      return { terminalTrips, cooperatives, activatedTrips };
     });
 
     broadcastActivatedLegacyTrips(result.activatedTrips);
 
     const { terminalTrips, cooperatives } = result;
-
     const laneMap = new Map();
 
     const ensureLane = (id, name) => {
@@ -391,7 +366,7 @@ export const getTerminalVans = async (req, res) => {
           cooperativeName: name ?? 'Unassigned cooperative',
           departing: [],
           boarding: [],
-          queued: [],
+          queued: [], // legacy only
           delayed: [],
         });
       }
@@ -420,11 +395,14 @@ export const getTerminalVans = async (req, res) => {
         destination: trip.route?.destination ?? null,
         availableSeats: trip.availableSeats,
         totalSeats: trip.totalSeats,
+        van: trip.van,
+        driver: trip.driver,
+        queueCooperative: trip.queueCooperative,
       },
     });
 
-    const queuedByLane = new Map();
     const unassigned = [];
+    const queuedByLane = new Map();
 
     for (const trip of terminalTrips) {
       const cooperativeId = laneIdOf(trip);
@@ -450,20 +428,14 @@ export const getTerminalVans = async (req, res) => {
       } else if (trip.status === 'DELAYED') {
         lane.delayed.push(entry);
       } else if (trip.status === 'QUEUED') {
-        // This is only a fallback for a legacy record encountered during
-        // a concurrent request. New check-ins are never assigned QUEUED.
         if (!queuedByLane.has(cooperativeId)) {
           queuedByLane.set(cooperativeId, []);
         }
-
-        queuedByLane.get(cooperativeId).push({
-          trip,
-          entry,
-        });
+        queuedByLane.get(cooperativeId).push({ trip, entry });
       }
     }
 
-    // Kept for older dispatcher clients. New return check-ins do not queue.
+    // Any QUEUED rows remaining after conversion are legacy/concurrent rows.
     for (const [cooperativeId, items] of queuedByLane.entries()) {
       items.sort((a, b) => {
         const diff =
@@ -472,41 +444,34 @@ export const getTerminalVans = async (req, res) => {
 
         if (diff !== 0) return diff;
 
-        const aNum =
-          a.trip.queueEntry?.queueNumber == null
-            ? 0n
-            : BigInt(a.trip.queueEntry.queueNumber);
+        const aNum = a.trip.queueEntry?.queueNumber == null
+          ? 0n
+          : BigInt(a.trip.queueEntry.queueNumber);
 
-        const bNum =
-          b.trip.queueEntry?.queueNumber == null
-            ? 0n
-            : BigInt(b.trip.queueEntry.queueNumber);
+        const bNum = b.trip.queueEntry?.queueNumber == null
+          ? 0n
+          : BigInt(b.trip.queueEntry.queueNumber);
 
-        return aNum < bNum
-          ? -1
-          : aNum > bNum
-            ? 1
-            : a.trip.id.localeCompare(b.trip.id);
+        return aNum < bNum ? -1 : aNum > bNum ? 1 : a.trip.id.localeCompare(b.trip.id);
       });
 
       const lane = laneMap.get(cooperativeId);
-
-      items.forEach(({ entry }, index) => {
-        lane.queued.push({
-          ...entry,
-          queuePosition: index + 1,
+      if (lane) {
+        items.forEach(({ entry }, index) => {
+          lane.queued.push({ ...entry, queuePosition: index + 1 });
         });
-      });
+      }
     }
 
+    const sortedLanes = Array.from(laneMap.values()).sort((a, b) =>
+      a.cooperativeName.localeCompare(b.cooperativeName),
+    );
+
     return res.status(200).json({
-      lanes: Array.from(laneMap.values()).sort((a, b) =>
-        a.cooperativeName.localeCompare(b.cooperativeName),
-      ),
-      // Retained for compatibility with older clients.
-      // New vans are checked in directly to BOARDING.
-      pending: [],
+      lanes: sortedLanes,
       unassigned,
+      // Backward compatibility for the earlier dispatcher dashboard.
+      pending: unassigned,
       cooperatives: cooperatives.map((item) => ({
         id: item.id,
         name: item.name,
@@ -531,14 +496,12 @@ function validateFix(fix) {
     !Number.isFinite(fix.lat) ||
     !Number.isFinite(fix.lng)
   ) {
-    return 'lat and lng must be numbers.';
+    return 'lat and lng must be finite numbers.';
   }
 
   if (
-    fix.lat < -90 ||
-    fix.lat > 90 ||
-    fix.lng < -180 ||
-    fix.lng > 180
+    fix.lat < -90 || fix.lat > 90 ||
+    fix.lng < -180 || fix.lng > 180
   ) {
     return 'Coordinates out of range.';
   }
@@ -548,6 +511,8 @@ function validateFix(fix) {
 
 export const updateDriverLocation = async (req, res) => {
   try {
+    assertDriver(req);
+
     const {
       tripId,
       tripIds,
@@ -560,27 +525,15 @@ export const updateDriverLocation = async (req, res) => {
       fixes,
     } = req.body ?? {};
 
-    const userId = req.user?.id;
+    const userId = req.user.id;
 
-    if (!userId) {
-      return res.status(401).json({
-        error: 'Authentication required.',
-      });
-    }
-
-    const targetIds = Array.from(
-      new Set(
-        [
-          ...(Array.isArray(tripIds) ? tripIds : []),
-          ...(tripId ? [tripId] : []),
-        ].filter((id) => typeof id === 'string' && id.length > 0),
-      ),
-    );
+    const targetIds = Array.from(new Set([
+      ...(Array.isArray(tripIds) ? tripIds : []),
+      ...(tripId ? [tripId] : []),
+    ].filter((id) => typeof id === 'string' && id.length > 0)));
 
     if (targetIds.length === 0) {
-      return res.status(400).json({
-        error: 'tripId is required.',
-      });
+      return res.status(400).json({ error: 'tripId is required.' });
     }
 
     if (targetIds.length > MAX_TRIPS_PER_FIX) {
@@ -589,10 +542,9 @@ export const updateDriverLocation = async (req, res) => {
       });
     }
 
-    const isBatch = Array.isArray(fixes) && fixes.length > 0;
     let fixList;
 
-    if (isBatch) {
+    if (Array.isArray(fixes) && fixes.length > 0) {
       const sliced = fixes.slice(-MAX_BATCH_FIXES);
       const now = Date.now();
 
@@ -607,17 +559,15 @@ export const updateDriverLocation = async (req, res) => {
           : now - (sliced.length - 1 - index) * 1000,
       }));
 
-      const valid = candidates.filter((fix) => !validateFix(fix));
+      fixList = candidates
+        .filter((fix) => !validateFix(fix))
+        .sort((a, b) => a.timestamp - b.timestamp);
 
-      if (valid.length === 0) {
+      if (fixList.length === 0) {
         return res.status(400).json({
-          error:
-            validateFix(candidates[0]) ??
-            'No valid fixes supplied.',
+          error: validateFix(candidates[0]) ?? 'No valid fixes supplied.',
         });
       }
-
-      fixList = valid.sort((a, b) => a.timestamp - b.timestamp);
     } else {
       const single = {
         lat,
@@ -628,39 +578,26 @@ export const updateDriverLocation = async (req, res) => {
         timestamp,
       };
 
-      const error = validateFix(single);
-
-      if (error) {
-        return res.status(400).json({
-          error,
-        });
+      const validationError = validateFix(single);
+      if (validationError) {
+        return res.status(400).json({ error: validationError });
       }
 
       fixList = [single];
     }
 
     const trips = await prisma.trip.findMany({
-      where: {
-        id: {
-          in: targetIds,
-        },
-      },
-      select: {
-        id: true,
-        driverId: true,
-        status: true,
-      },
+      where: { id: { in: targetIds } },
+      select: { id: true, driverId: true, status: true },
     });
 
     if (trips.length !== targetIds.length) {
-      return res.status(404).json({
-        error: 'Trip not found.',
-      });
+      return res.status(404).json({ error: 'Trip not found.' });
     }
 
     if (trips.some((trip) => trip.driverId !== userId)) {
       return res.status(403).json({
-        error: 'You are not the driver of this trip.',
+        error: 'You are not the driver of every requested trip.',
       });
     }
 
@@ -669,9 +606,7 @@ export const updateDriverLocation = async (req, res) => {
     );
 
     if (activeTrips.length === 0) {
-      return res.status(400).json({
-        error: 'Trip is no longer active.',
-      });
+      return res.status(400).json({ error: 'Trip is no longer active.' });
     }
 
     const results = [];
@@ -684,7 +619,6 @@ export const updateDriverLocation = async (req, res) => {
 
       for (const fix of fixList) {
         const result = ingestLocation(trip.id, fix);
-
         currentEntry = result.entry ?? currentEntry;
 
         if (result.accepted) {
@@ -707,19 +641,17 @@ export const updateDriverLocation = async (req, res) => {
 
       results.push({
         tripId: trip.id,
-        accepted: !!acceptedEntry,
+        accepted: Boolean(acceptedEntry),
         reason: acceptedEntry ? null : lastReason,
       });
 
-      if (!firstEntry) {
-        firstEntry = currentEntry;
-      }
+      if (!firstEntry) firstEntry = currentEntry;
     }
 
     return res.status(200).json({
       ok: true,
       entry: firstEntry,
-      accepted: results.some((result) => result.accepted),
+      accepted: results.some((item) => item.accepted),
       results,
       serverTime: Date.now(),
     });
@@ -733,98 +665,115 @@ export const updateDriverLocation = async (req, res) => {
   }
 };
 
-// ─── Persist seat counts ─────────────────────────────────────────────────────
+// ─── Persist seat availability ───────────────────────────────────────────────
+// The van record is the capacity authority. Drivers may update available seats,
+// but cannot change Van.capacity or send a stale update from the previous leg.
 export const updateTripSeats = async (req, res) => {
   try {
+    assertDriver(req);
+
     const { id } = req.params;
-    const { availableSeats, totalSeats } = req.body ?? {};
-    const userId = req.user?.id;
+    const { availableSeats, direction } = req.body ?? {};
+    const userId = req.user.id;
 
-    if (!userId) {
-      return res.status(401).json({
-        error: 'Authentication required.',
-      });
-    }
-
-    if (
-      typeof availableSeats !== 'number' ||
-      typeof totalSeats !== 'number'
-    ) {
+    if (typeof availableSeats !== 'number' || !Number.isInteger(availableSeats)) {
       return res.status(400).json({
-        error: 'availableSeats and totalSeats must be numbers.',
+        error: 'availableSeats must be a whole number.',
       });
     }
 
-    if (
-      !Number.isInteger(availableSeats) ||
-      !Number.isInteger(totalSeats)
-    ) {
+    if (!['OUTBOUND', 'RETURN'].includes(direction)) {
       return res.status(400).json({
-        error: 'Seat counts must be whole numbers.',
+        error: 'The current trip direction is required when saving seats.',
       });
     }
 
-    if (totalSeats < 1 || totalSeats > 100) {
-      return res.status(400).json({
-        error: 'totalSeats must be between 1 and 100.',
-      });
-    }
-
-    if (availableSeats < 0 || availableSeats > totalSeats) {
-      return res.status(400).json({
-        error: 'availableSeats must be between 0 and totalSeats.',
-      });
-    }
-
-    const trip = await prisma.trip.findUnique({
-      where: {
-        id,
-      },
-      select: {
-        id: true,
-        driverId: true,
-        status: true,
-      },
+    const preflight = await prisma.trip.findUnique({
+      where: { id },
+      select: { id: true, vanId: true },
     });
 
-    if (!trip) {
-      return res.status(404).json({
-        error: 'Trip not found.',
-      });
+    if (!preflight) {
+      return res.status(404).json({ error: 'Trip not found.' });
     }
 
-    if (trip.driverId !== userId) {
-      return res.status(403).json({
-        error: 'You are not the driver of this trip.',
-      });
-    }
+    const result = await prisma.$transaction(async (tx) => {
+      await lockVan(tx, preflight.vanId);
 
-    if (['COMPLETED', 'CANCELLED'].includes(trip.status)) {
-      return res.status(400).json({
-        error: 'Trip is no longer active.',
+      const trip = await tx.trip.findUnique({
+        where: { id },
+        include: {
+          van: {
+            select: { id: true, capacity: true },
+          },
+        },
       });
-    }
 
-    await prisma.trip.update({
-      where: {
-        id,
-      },
-      data: {
-        availableSeats,
-        totalSeats,
-      },
+      if (!trip) {
+        throw new HttpError(404, 'Trip not found.');
+      }
+
+      if (trip.driverId !== userId) {
+        throw new HttpError(403, 'You are not the driver of this trip.');
+      }
+
+      if (trip.direction !== direction) {
+        throw new HttpError(
+          409,
+          'This seat update belongs to the previous trip leg. Refresh the trip before changing seats.',
+        );
+      }
+
+      if (trip.status !== 'BOARDING') {
+        throw new HttpError(
+          409,
+          'Seat availability can only be changed while the van is boarding.',
+        );
+      }
+
+      const capacity = Number(trip.van?.capacity);
+
+      if (!Number.isInteger(capacity) || capacity < 1 || capacity > 100) {
+        throw new HttpError(
+          409,
+          'The registered van capacity is invalid. Ask an administrator to correct it.',
+        );
+      }
+
+      if (availableSeats < 0 || availableSeats > capacity) {
+        throw new HttpError(
+          400,
+          `availableSeats must be between 0 and the registered capacity (${capacity}).`,
+        );
+      }
+
+      const updated = await tx.trip.update({
+        where: { id },
+        data: {
+          availableSeats,
+          totalSeats: capacity,
+        },
+        select: {
+          id: true,
+          direction: true,
+          availableSeats: true,
+          totalSeats: true,
+        },
+      });
+
+      return updated;
     });
 
     emitFleetEvent('seat_update_broadcast', {
-      tripId: id,
-      availableSeats,
-      totalSeats,
+      tripId: result.id,
+      direction: result.direction,
+      availableSeats: result.availableSeats,
+      totalSeats: result.totalSeats,
     });
 
     return res.status(200).json({
       ok: true,
-      availableSeats,
-      totalSeats,
+      ...result,
     });
   } catch (error) {
     return handleError(
@@ -839,20 +788,11 @@ export const updateTripSeats = async (req, res) => {
 // ─── Driver status updates ───────────────────────────────────────────────────
 export const updateTripStatus = async (req, res) => {
   try {
+    assertDriver(req);
+
     const { id } = req.params;
     const { newStatus } = req.body ?? {};
-    const userId = req.user?.id;
-
-    if (!userId) {
-      throw new HttpError(401, 'Authentication required.');
-    }
-
-    if (req.user?.role !== 'DRIVER') {
-      throw new HttpError(
-        403,
-        'Only the assigned driver may update trip status. Terminal departure is confirmed by QR scan.',
-      );
-    }
+    const userId = req.user.id;
 
     if (
       typeof newStatus !== 'string' ||
@@ -861,14 +801,25 @@ export const updateTripStatus = async (req, res) => {
       throw new HttpError(400, 'A valid newStatus is required.');
     }
 
+    const preflight = await prisma.trip.findUnique({
+      where: { id },
+      select: { id: true, vanId: true },
+    });
+
+    if (!preflight) {
+      throw new HttpError(404, 'Trip not found.');
+    }
+
     const updatedTrip = await prisma.$transaction(async (tx) => {
+      await lockVan(tx, preflight.vanId);
+
       const trip = await tx.trip.findUnique({
-        where: {
-          id,
-        },
+        where: { id },
         include: {
           van: {
             select: {
+              id: true,
+              capacity: true,
               cooperativeId: true,
             },
           },
@@ -880,13 +831,8 @@ export const updateTripStatus = async (req, res) => {
       }
 
       if (trip.driverId !== userId) {
-        throw new HttpError(
-          403,
-          'You are not the driver of this trip.',
-        );
+        throw new HttpError(403, 'You are not the driver of this trip.');
       }
-
-      await lockVan(tx, trip.vanId);
 
       if (newStatus === 'ARRIVING') {
         throw new HttpError(
@@ -896,7 +842,6 @@ export const updateTripStatus = async (req, res) => {
       }
 
       const allowed = VALID_TRANSITIONS[trip.status] ?? [];
-
       if (!allowed.includes(newStatus)) {
         throw new HttpError(
           400,
@@ -904,53 +849,48 @@ export const updateTripStatus = async (req, res) => {
         );
       }
 
-      if (
-        newStatus === 'COMPLETED' &&
-        trip.direction !== 'RETURN'
-      ) {
-        throw new HttpError(
-          400,
-          'Your outbound trip must be checked in by the dispatcher at the terminal first.',
-        );
-      }
-
-      if (
-        newStatus === 'COMPLETED' &&
-        trip.direction === 'RETURN' &&
-        !trip.actualDeparture
-      ) {
-        throw new HttpError(
-          400,
-          'The dispatcher must scan the van out of the terminal before the return trip can be completed.',
-        );
-      }
-
-      if (
-        newStatus === 'DEPARTED' &&
-        trip.direction === 'RETURN'
-      ) {
+      if (newStatus === 'DEPARTED' && trip.direction === 'RETURN') {
         throw new HttpError(
           400,
           'Leaving the terminal must be confirmed by the dispatcher scanning your van QR code.',
         );
       }
 
-      const data = {
-        status: newStatus,
-      };
+      if (newStatus === 'COMPLETED') {
+        if (trip.direction !== 'RETURN') {
+          throw new HttpError(
+            400,
+            'Your outbound trip must be checked in by the dispatcher at the terminal first.',
+          );
+        }
+
+        if (!trip.actualDeparture) {
+          throw new HttpError(
+            400,
+            'The dispatcher must scan the van out of the terminal before the return trip can be completed.',
+          );
+        }
+      }
+
+      const now = new Date();
+      const data = { status: newStatus };
 
       if (
         newStatus === 'DEPARTED' &&
         trip.direction === 'OUTBOUND' &&
         !trip.actualDeparture
       ) {
-        data.actualDeparture = new Date();
+        data.actualDeparture = now;
+      }
+
+      // Completion marks the driver's arrival back at the municipality.
+      // Terminal check-in/check-out timestamps remain preserved in Attendance.
+      if (newStatus === 'COMPLETED') {
+        data.actualArrival = now;
       }
 
       const updated = await tx.trip.update({
-        where: {
-          id,
-        },
+        where: { id },
         data,
         include: TRIP_INCLUDE,
       });
@@ -970,18 +910,13 @@ export const updateTripStatus = async (req, res) => {
             cancelledAt: null,
             departedAt: null,
           },
-          data: {
-            cancelledAt: new Date(),
-          },
+          data: { cancelledAt: now },
         });
       }
 
       if (['COMPLETED', 'CANCELLED'].includes(newStatus)) {
         await releaseVanIfFree(tx, trip.vanId, id);
       }
-
-      // There is no cooperative boarding slot to release and no next van
-      // to promote. Every checked-in return van may board simultaneously.
 
       return updated;
     });
@@ -994,15 +929,8 @@ export const updateTripStatus = async (req, res) => {
 
     if (['COMPLETED', 'CANCELLED'].includes(updatedTrip.status)) {
       clearTripLocation(updatedTrip.id);
-
-      broadcastStopTracking(
-        updatedTrip.id,
-        updatedTrip.driverId,
-      );
-
-      emitFleetEvent('trip_removed', {
-        tripId: updatedTrip.id,
-      });
+      broadcastStopTracking(updatedTrip.id, updatedTrip.driverId);
+      emitFleetEvent('trip_removed', { tripId: updatedTrip.id });
     }
 
     return res.status(200).json({
@@ -1021,12 +949,10 @@ export const updateTripStatus = async (req, res) => {
 
 // ─── Permanent van QR: check-in and exit ──────────────────────────────────────
 const isExitScannable = (trip) =>
-  trip.direction === 'RETURN' &&
-  trip.status === 'DEPARTING';
+  trip.direction === 'RETURN' && trip.status === 'DEPARTING';
 
 const isCheckInScannable = (trip) =>
-  trip.direction === 'OUTBOUND' &&
-  CHECK_IN_STATUSES.includes(trip.status);
+  trip.direction === 'OUTBOUND' && CHECK_IN_STATUSES.includes(trip.status);
 
 export const handleQrScan = async (req, res) => {
   try {
@@ -1043,38 +969,23 @@ export const handleQrScan = async (req, res) => {
       throw new HttpError(400, 'qrToken is required.');
     }
 
-    // Only the signed permanent van identifier is trusted.
-    // Any client-supplied tripId is deliberately ignored.
-    const vanId = verifyVanQrToken(qrToken);
-
-    if (!vanId) {
-      throw new HttpError(
-        400,
-        'Invalid or unrecognized van QR code.',
-      );
+    let vanId;
+    try {
+      vanId = verifyVanQrToken(qrToken);
+    } catch {
+      vanId = null;
     }
 
-    /*
-     * Commit conversion of old queued return trips separately.
-     * This means older queued records are released even if the current scan
-     * later returns a duplicate-scan or checkpoint error.
-     */
-    const legacyActivated = await prisma.$transaction((tx) =>
-      activateLegacyQueuedReturns(tx, userId),
-    );
-
-    broadcastActivatedLegacyTrips(legacyActivated);
+    if (!vanId || typeof vanId !== 'string') {
+      throw new HttpError(400, 'Invalid or unrecognized van QR code.');
+    }
 
     const result = await prisma.$transaction(async (tx) => {
       await lockVan(tx, vanId);
 
       const van = await tx.van.findUnique({
-        where: {
-          id: vanId,
-        },
-        include: {
-          cooperative: true,
-        },
+        where: { id: vanId },
+        include: { cooperative: true },
       });
 
       if (!van) {
@@ -1084,89 +995,47 @@ export const handleQrScan = async (req, res) => {
         );
       }
 
+      if (van.status === 'MAINTENANCE') {
+        throw new HttpError(
+          409,
+          `${van.plateNumber} is under maintenance and cannot be checked in or released.`,
+        );
+      }
+
       const activeTrips = await tx.trip.findMany({
         where: {
           vanId,
-          status: {
-            notIn: ['COMPLETED', 'CANCELLED'],
-          },
+          status: { in: ACTIVE_STATUSES },
         },
         orderBy: [
-          {
-            scheduledTime: 'asc',
-          },
-          {
-            id: 'asc',
-          },
+          { scheduledTime: 'asc' },
+          { id: 'asc' },
         ],
       });
 
-      const candidates = activeTrips.filter(
-        (trip) =>
-          isExitScannable(trip) ||
-          isCheckInScannable(trip),
-      );
-
-      if (candidates.length === 0) {
-        const existingReturn = activeTrips.find(
-          (trip) => trip.direction === 'RETURN',
-        );
-
-        if (
-          existingReturn &&
-          TERMINAL_SLOT_STATUSES.includes(existingReturn.status)
-        ) {
-          throw new HttpError(
-            409,
-            `${van.plateNumber} is already checked in and may board passengers. Scan again only when the driver is ready to depart.`,
-          );
-        }
-
-        if (existingReturn?.status === 'QUEUED') {
-          // This should only occur during a concurrent legacy conversion.
-          throw new HttpError(
-            409,
-            `${van.plateNumber} is already checked in. Refresh the terminal list; it is being released for boarding.`,
-          );
-        }
-
-        if (existingReturn?.status === 'DEPARTED') {
-          throw new HttpError(
-            409,
-            `${van.plateNumber} has already been scanned out of the terminal.`,
-          );
-        }
-
-        if (activeTrips.length === 0) {
-          throw new HttpError(
-            400,
-            `${van.plateNumber} has no active trip right now.`,
-          );
-        }
-
-        throw new HttpError(
-          400,
-          `${van.plateNumber} is not at a valid QR checkpoint yet. The outbound driver must mark the trip DEPARTED, or the return driver must mark Ready to Depart.`,
-        );
-      }
-
-      if (candidates.length > 1) {
+      // This is a hard invariant for a permanent van-only QR.
+      if (activeTrips.length > 1) {
         throw new HttpError(
           409,
-          `More than one trip for ${van.plateNumber} is ready for a QR checkpoint. Resolve the active trip before scanning this permanent van QR.`,
+          `${van.plateNumber} has more than one unfinished trip. An administrator must resolve the duplicate trips before this van can be scanned.`,
         );
       }
 
-      const trip = candidates[0];
+      if (activeTrips.length === 0) {
+        throw new HttpError(
+          400,
+          `${van.plateNumber} has no unfinished trip. The driver must start a trip first.`,
+        );
+      }
 
-      // ─── EXIT: dispatcher confirms departure from terminal ──────────────
+      const trip = activeTrips[0];
+
+      // ─── EXIT: dispatcher confirms return departure ────────────────────
       if (isExitScannable(trip)) {
         const checkedOutAt = new Date();
 
         const departed = await tx.trip.update({
-          where: {
-            id: trip.id,
-          },
+          where: { id: trip.id },
           data: {
             status: 'DEPARTED',
             actualDeparture: checkedOutAt,
@@ -1182,27 +1051,29 @@ export const handleQrScan = async (req, res) => {
           },
         });
 
-        await tx.attendance.updateMany({
+        const attendance = await tx.attendance.updateMany({
           where: {
             tripId: trip.id,
             checkOutAt: null,
           },
-          data: {
-            checkOutAt: checkedOutAt,
-          },
+          data: { checkOutAt: checkedOutAt },
         });
 
-        // Update an old QueueEntry if one exists. New check-ins do not
-        // create queue entries because FIFO is no longer used.
+        if (attendance.count === 0) {
+          throw new HttpError(
+            409,
+            `${van.plateNumber} has no open check-in attendance record. Ask an administrator to review the trip before releasing it.`,
+          );
+        }
+
+        // Close any legacy FIFO row. New check-ins never create one.
         await tx.queueEntry.updateMany({
           where: {
             tripId: trip.id,
             departedAt: null,
             cancelledAt: null,
           },
-          data: {
-            departedAt: checkedOutAt,
-          },
+          data: { departedAt: checkedOutAt },
         });
 
         await tx.qrScanLog.create({
@@ -1220,107 +1091,115 @@ export const handleQrScan = async (req, res) => {
         };
       }
 
-      // ─── CHECK-IN: every return van may board immediately ────────────────
-      if (!van.cooperativeId || !van.cooperative) {
+      // ─── CHECK-IN: every valid outbound arrival boards immediately ─────
+      if (isCheckInScannable(trip)) {
+        if (!van.cooperativeId || !van.cooperative) {
+          throw new HttpError(
+            409,
+            `${van.plateNumber} has no approved cooperative assigned. Ask an administrator to approve its cooperative before terminal check-in.`,
+          );
+        }
+
+        if (van.cooperative.isActive === false) {
+          throw new HttpError(
+            409,
+            `The cooperative assigned to ${van.plateNumber} is inactive. Contact an administrator.`,
+          );
+        }
+
+        const capacity = Number(van.capacity);
+        if (!Number.isInteger(capacity) || capacity < 1 || capacity > 100) {
+          throw new HttpError(
+            409,
+            `${van.plateNumber} has an invalid registered capacity. Ask an administrator to correct it.`,
+          );
+        }
+
+        const existingAttendance = await tx.attendance.findUnique({
+          where: { tripId: trip.id },
+        });
+
+        if (existingAttendance) {
+          throw new HttpError(
+            409,
+            `${van.plateNumber} has already been checked in for this trip.`,
+          );
+        }
+
+        const checkedInAt = new Date();
+
+        // No cooperative slot, no FIFO position, and no new QueueEntry.
+        // Every eligible scanned van becomes BOARDING immediately.
+        const checkedInTrip = await tx.trip.update({
+          where: { id: trip.id },
+          data: {
+            status: 'BOARDING',
+            direction: 'RETURN',
+            queueCooperativeId: van.cooperativeId,
+            actualArrival: checkedInAt,
+            availableSeats: capacity,
+            totalSeats: capacity,
+          },
+          include: TRIP_INCLUDE,
+        });
+
+        await tx.attendance.create({
+          data: {
+            tripId: trip.id,
+            vanId,
+            scannedById: userId,
+            checkInAt: checkedInAt,
+          },
+        });
+
+        await tx.tripStatusHistory.create({
+          data: {
+            tripId: trip.id,
+            status: 'BOARDING',
+            recordedById: userId,
+          },
+        });
+
+        await tx.qrScanLog.create({
+          data: {
+            tripId: trip.id,
+            vanId,
+            scannedById: userId,
+            action: 'TERMINAL_CHECK_IN_BOARDING',
+          },
+        });
+
+        return {
+          kind: 'CHECK_IN',
+          trip: checkedInTrip,
+        };
+      }
+
+      if (trip.direction === 'RETURN' && trip.status === 'BOARDING') {
         throw new HttpError(
           409,
-          `${van.plateNumber} has no approved cooperative assigned. Ask an administrator to approve its cooperative before terminal check-in.`,
+          `${van.plateNumber} is already checked in and may board passengers. Scan again only after the driver marks it ready to depart.`,
         );
       }
 
-      if (van.cooperative.isActive === false) {
+      if (trip.direction === 'RETURN' && trip.status === 'DEPARTED') {
         throw new HttpError(
           409,
-          `The cooperative assigned to ${van.plateNumber} is inactive. Contact an administrator.`,
+          `${van.plateNumber} has already been scanned out of the terminal.`,
         );
       }
 
-      const seatCapacity = Number(van.capacity);
-
-      if (
-        !Number.isInteger(seatCapacity) ||
-        seatCapacity < 1
-      ) {
+      if (trip.status === 'QUEUED') {
         throw new HttpError(
           409,
-          `${van.plateNumber} has an invalid seat capacity. Ask an administrator to correct the van capacity before checking it in.`,
+          `${van.plateNumber} has a legacy queued trip. Refresh the dispatcher terminal view to convert it to BOARDING.`,
         );
       }
 
-      const checkedInAt = new Date();
-
-      const priorAttendance = await tx.attendance.findUnique({
-        where: {
-          tripId: trip.id,
-        },
-      });
-
-      if (priorAttendance) {
-        throw new HttpError(
-          409,
-          `${van.plateNumber} already has an attendance record for this trip.`,
-        );
-      }
-
-      /*
-       * IMPORTANT:
-       * - No cooperative slot check.
-       * - No FIFO position.
-       * - No QUEUED status.
-       * - No new QueueEntry is created.
-       * Each checked-in van immediately becomes BOARDING.
-       */
-      const checkedInTrip = await tx.trip.update({
-        where: {
-          id: trip.id,
-        },
-        data: {
-          status: 'BOARDING',
-          direction: 'RETURN',
-          queueCooperativeId: van.cooperativeId,
-          actualArrival: trip.actualArrival ?? checkedInAt,
-
-          // Reset the seats to the van's full approved capacity.
-          // This gives commuters an accurate starting seat count
-          // for the next trip from the terminal.
-          availableSeats: seatCapacity,
-          totalSeats: seatCapacity,
-        },
-        include: TRIP_INCLUDE,
-      });
-
-      await tx.attendance.create({
-        data: {
-          tripId: trip.id,
-          vanId,
-          scannedById: userId,
-          checkInAt: checkedInAt,
-        },
-      });
-
-      await tx.tripStatusHistory.create({
-        data: {
-          tripId: trip.id,
-          status: 'BOARDING',
-          recordedById: userId,
-        },
-      });
-
-      await tx.qrScanLog.create({
-        data: {
-          tripId: trip.id,
-          vanId,
-          scannedById: userId,
-          action: 'TERMINAL_CHECK_IN_BOARDING',
-        },
-      });
-
-      return {
-        kind: 'CHECK_IN',
-        trip: checkedInTrip,
-        queued: false,
-        queuePosition: null,
-      };
+      throw new HttpError(
+        400,
+        `${van.plateNumber} is not at a valid QR checkpoint. The outbound driver must mark the trip DEPARTED, or the return driver must mark it Ready to Depart.`,
+      );
     });
 
     emitFleetEvent('trip_status_changed', {
@@ -1329,23 +1208,21 @@ export const handleQrScan = async (req, res) => {
       trip: result.trip,
     });
 
-    // Tell the public tracking page that the seats have reset.
     if (result.kind === 'CHECK_IN') {
       emitFleetEvent('seat_update_broadcast', {
         tripId: result.trip.id,
+        direction: result.trip.direction,
         availableSeats: result.trip.availableSeats,
         totalSeats: result.trip.totalSeats,
       });
     }
 
     const plate = result.trip.van?.plateNumber ?? 'Van';
-    const destination =
-      result.trip.route?.origin ?? 'its municipality';
+    const destination = result.trip.route?.origin ?? 'its municipality';
 
-    const message =
-      result.kind === 'EXIT'
-        ? `${plate} cleared to leave — departed for ${destination}.`
-        : `${plate} checked in under ${result.trip.van?.cooperative?.name ?? 'its cooperative'}. It may board passengers now. Available seats reset to ${result.trip.availableSeats}.`;
+    const message = result.kind === 'EXIT'
+      ? `${plate} cleared to leave — departed for ${destination}.`
+      : `${plate} checked in under ${result.trip.van?.cooperative?.name ?? 'its cooperative'}. It may board passengers now. Seats reset to ${result.trip.availableSeats}.`;
 
     return res.status(200).json({
       message,
@@ -1354,8 +1231,7 @@ export const handleQrScan = async (req, res) => {
       queued: false,
       queuePosition: null,
       needsQueue: false,
-      homeCooperativeId:
-        result.trip.van?.cooperativeId ?? null,
+      homeCooperativeId: result.trip.van?.cooperativeId ?? null,
     });
   } catch (error) {
     return handleError(
@@ -1367,25 +1243,21 @@ export const handleQrScan = async (req, res) => {
   }
 };
 
-// ─── Driver's active trips ───────────────────────────────────────────────────
+// ─── Driver's unfinished trip ────────────────────────────────────────────────
 export const getMyTrips = async (req, res) => {
   try {
+    assertDriver(req);
+
     const trips = await prisma.trip.findMany({
       where: {
         driverId: req.user.id,
-        status: {
-          notIn: ['COMPLETED', 'CANCELLED'],
-        },
+        status: { in: ACTIVE_STATUSES },
       },
       include: TRIP_INCLUDE,
-      orderBy: {
-        scheduledTime: 'desc',
-      },
+      orderBy: { scheduledTime: 'desc' },
     });
 
-    return res.status(200).json(
-      trips.map(withVanQrToken),
-    );
+    return res.status(200).json(trips.map(withVanQrToken));
   } catch (error) {
     return handleError(
       res,
@@ -1396,32 +1268,33 @@ export const getMyTrips = async (req, res) => {
   }
 };
 
-// ─── Driver self-starts outbound municipality trip ───────────────────────────
+// ─── Driver self-starts outbound trip ────────────────────────────────────────
 export const selfStartTrip = async (req, res) => {
   try {
-    const { origin, destination, routeName } = req.body ?? {};
+    assertDriver(req);
+
+    const { origin, destination } = req.body ?? {};
 
     if (
-      ![origin, destination, routeName].every(
-        (value) =>
-          typeof value === 'string' &&
-          value.trim(),
-      )
+      typeof origin !== 'string' || !origin.trim() ||
+      typeof destination !== 'string' || !destination.trim()
     ) {
       return res.status(400).json({
-        error: 'origin, destination, and routeName are all required.',
+        error: 'origin and destination are required.',
       });
     }
 
-    const driverUserId = req.user?.id;
+    if (destination.trim().toLowerCase() !== HOME_TERMINAL_NAME.toLowerCase()) {
+      return res.status(400).json({
+        error: `Outbound trips must have ${HOME_TERMINAL_NAME} as their destination.`,
+      });
+    }
+
+    const driverUserId = req.user.id;
 
     const driverWithVan = await prisma.user.findUnique({
-      where: {
-        id: driverUserId,
-      },
-      include: {
-        assignedVan: true,
-      },
+      where: { id: driverUserId },
+      include: { assignedVan: true },
     });
 
     if (!driverWithVan?.assignedVan) {
@@ -1431,36 +1304,55 @@ export const selfStartTrip = async (req, res) => {
     }
 
     if (!driverWithVan.isActive) {
-      return res.status(403).json({
-        error: 'Your driver account is inactive.',
-      });
+      return res.status(403).json({ error: 'Your driver account is inactive.' });
     }
 
     const van = driverWithVan.assignedVan;
-
     if (van.status === 'MAINTENANCE') {
       return res.status(400).json({
         error: `Van ${van.plateNumber} is under maintenance. Contact the dispatcher.`,
       });
     }
 
+    const normalizedOrigin = origin.trim();
+    const normalizedRouteName = `${normalizedOrigin} → ${HOME_TERMINAL_NAME}`;
+
     const newTrip = await prisma.$transaction(async (tx) => {
       await lockDriver(tx, driverUserId);
       await lockVan(tx, van.id);
 
+      const currentDriver = await tx.user.findUnique({
+        where: { id: driverUserId },
+        include: { assignedVan: true },
+      });
+
+      if (!currentDriver?.isActive || currentDriver.assignedVan?.id !== van.id) {
+        throw new HttpError(
+          409,
+          'Your driver or van assignment changed. Refresh your account and try again.',
+        );
+      }
+
+      if (currentDriver.assignedVan.status === 'MAINTENANCE') {
+        throw new HttpError(409, 'Your assigned van is under maintenance.');
+      }
+
+      await assertNoActiveTripForDriverOrVan(tx, {
+        driverId: driverUserId,
+        vanId: van.id,
+      });
+
       let route = await tx.route.findFirst({
-        where: {
-          name: routeName.trim(),
-        },
+        where: { name: normalizedRouteName },
       });
 
       if (!route) {
         try {
           route = await tx.route.create({
             data: {
-              name: routeName.trim(),
-              origin: origin.trim(),
-              destination: destination.trim(),
+              name: normalizedRouteName,
+              origin: normalizedOrigin,
+              destination: HOME_TERMINAL_NAME,
             },
           });
         } catch (error) {
@@ -1469,9 +1361,7 @@ export const selfStartTrip = async (req, res) => {
             error.code === 'P2002'
           ) {
             route = await tx.route.findFirst({
-              where: {
-                name: routeName.trim(),
-              },
+              where: { name: normalizedRouteName },
             });
           } else {
             throw error;
@@ -1480,35 +1370,24 @@ export const selfStartTrip = async (req, res) => {
       }
 
       if (!route) {
-        throw new HttpError(
-          500,
-          'Failed to resolve route for this trip.',
-        );
+        throw new HttpError(500, 'Failed to resolve route for this trip.');
       }
 
-      await assertNoDuplicateActiveTrip(
-        tx,
-        driverUserId,
-        route,
-      );
+      const capacity = Number(currentDriver.assignedVan.capacity);
+      if (!Number.isInteger(capacity) || capacity < 1 || capacity > 100) {
+        throw new HttpError(409, 'Your van has an invalid registered seat capacity.');
+      }
 
-      const vanClaim = await tx.van.updateMany({
+      const claimed = await tx.van.updateMany({
         where: {
           id: van.id,
-          status: {
-            in: ['IDLE', 'ON_TRIP'],
-          },
+          status: { in: ['IDLE', 'ON_TRIP'] },
         },
-        data: {
-          status: 'ON_TRIP',
-        },
+        data: { status: 'ON_TRIP' },
       });
 
-      if (vanClaim.count === 0) {
-        throw new HttpError(
-          400,
-          `Van ${van.plateNumber} is not available for a new trip.`,
-        );
+      if (claimed.count !== 1) {
+        throw new HttpError(409, `Van ${van.plateNumber} is not available for a new trip.`);
       }
 
       return tx.trip.create({
@@ -1519,17 +1398,14 @@ export const selfStartTrip = async (req, res) => {
           status: 'BOARDING',
           direction: 'OUTBOUND',
           scheduledTime: new Date(),
-          availableSeats: van.capacity,
-          totalSeats: van.capacity,
+          availableSeats: capacity,
+          totalSeats: capacity,
         },
         include: TRIP_INCLUDE,
       });
     });
 
-    emitFleetEvent('trip_dispatched', {
-      trip: newTrip,
-    });
-
+    emitFleetEvent('trip_dispatched', { trip: newTrip });
     emitFleetEvent('trip_status_changed', {
       tripId: newTrip.id,
       status: newTrip.status,
@@ -1538,9 +1414,9 @@ export const selfStartTrip = async (req, res) => {
 
     broadcastStartTracking(newTrip);
 
-    return res.status(201).json(
-      withVanQrToken(newTrip),
-    );
+    return res.status(201).json({
+      trip: withVanQrToken(newTrip),
+    });
   } catch (error) {
     return handleError(
       res,
@@ -1554,37 +1430,31 @@ export const selfStartTrip = async (req, res) => {
 // ─── Dispatcher resources ────────────────────────────────────────────────────
 export const getDispatchResources = async (req, res) => {
   try {
-    const [routes, vans, drivers] = await Promise.all([
-      prisma.route.findMany({
-        orderBy: {
-          name: 'asc',
-        },
-      }),
+    assertDispatcher(req);
 
+    const [routes, vans, drivers] = await Promise.all([
+      prisma.route.findMany({ orderBy: { name: 'asc' } }),
       prisma.van.findMany({
         where: {
-          status: {
-            in: ['IDLE', 'ON_TRIP'],
+          status: { in: ['IDLE', 'ON_TRIP'] },
+          trips: {
+            none: {
+              status: { in: ACTIVE_STATUSES },
+            },
           },
         },
-        include: {
-          cooperative: true,
-        },
+        include: { cooperative: true },
       }),
-
       prisma.user.findMany({
         where: {
           role: 'DRIVER',
           isActive: true,
+          assignedVanId: { not: null },
         },
       }),
     ]);
 
-    return res.status(200).json({
-      routes,
-      vans,
-      drivers,
-    });
+    return res.status(200).json({ routes, vans, drivers });
   } catch (error) {
     return handleError(
       res,
@@ -1598,6 +1468,8 @@ export const getDispatchResources = async (req, res) => {
 // ─── Dispatcher creates an outbound trip ─────────────────────────────────────
 export const createTrip = async (req, res) => {
   try {
+    assertDispatcher(req);
+
     const { routeId, vanId, driverId } = req.body ?? {};
 
     if (!routeId || !vanId || !driverId) {
@@ -1610,77 +1482,65 @@ export const createTrip = async (req, res) => {
       await lockDriver(tx, driverId);
       await lockVan(tx, vanId);
 
-      const route = await tx.route.findUnique({
-        where: {
-          id: routeId,
-        },
-      });
-
-      if (!route) {
-        throw new HttpError(
-          400,
-          'Dispatch failed: route not found.',
-        );
-      }
-
-      const [van, driver] = await Promise.all([
-        tx.van.findUnique({
-          where: {
-            id: vanId,
-          },
-        }),
-
+      const [route, van, driver] = await Promise.all([
+        tx.route.findUnique({ where: { id: routeId } }),
+        tx.van.findUnique({ where: { id: vanId } }),
         tx.user.findUnique({
-          where: {
-            id: driverId,
-          },
+          where: { id: driverId },
           select: {
             id: true,
             role: true,
             isActive: true,
+            assignedVanId: true,
           },
         }),
       ]);
 
+      if (!route) {
+        throw new HttpError(400, 'Dispatch failed: route not found.');
+      }
+
       if (!van) {
-        throw new HttpError(
-          400,
-          'Dispatch failed: van not found.',
-        );
+        throw new HttpError(400, 'Dispatch failed: van not found.');
       }
 
       if (van.status === 'MAINTENANCE') {
+        throw new HttpError(400, 'Dispatch failed: this van is under maintenance.');
+      }
+
+      if (!driver || driver.role !== 'DRIVER' || !driver.isActive) {
+        throw new HttpError(400, 'Dispatch failed: select an active approved driver.');
+      }
+
+      // A driver is permanently assigned to one van in this system.
+      if (driver.assignedVanId !== vanId) {
         throw new HttpError(
-          400,
-          'Dispatch failed: this van is under maintenance.',
+          409,
+          'The selected driver is not assigned to this van. Correct the driver/van assignment first.',
         );
       }
 
-      if (
-        !driver ||
-        driver.role !== 'DRIVER' ||
-        !driver.isActive
-      ) {
-        throw new HttpError(
-          400,
-          'Dispatch failed: select an active approved driver.',
-        );
-      }
-
-      await assertNoDuplicateActiveTrip(
-        tx,
+      await assertNoActiveTripForDriverOrVan(tx, {
         driverId,
-        route,
-      );
+        vanId,
+      });
 
-      await tx.van.update({
+      const capacity = Number(van.capacity);
+      if (!Number.isInteger(capacity) || capacity < 1 || capacity > 100) {
+        throw new HttpError(409, 'The selected van has an invalid registered capacity.');
+      }
+
+      const claimed = await tx.van.updateMany({
         where: {
           id: vanId,
+          status: { in: ['IDLE', 'ON_TRIP'] },
         },
-        data: {
-          status: 'ON_TRIP',
-        },
+        data: { status: 'ON_TRIP' },
       });
+
+      if (claimed.count !== 1) {
+        throw new HttpError(409, 'The selected van is no longer available. Refresh dispatch resources.');
+      }
 
       return tx.trip.create({
         data: {
@@ -1690,17 +1550,14 @@ export const createTrip = async (req, res) => {
           status: 'BOARDING',
           direction: 'OUTBOUND',
           scheduledTime: new Date(),
-          availableSeats: van.capacity ?? 14,
-          totalSeats: van.capacity ?? 14,
+          availableSeats: capacity,
+          totalSeats: capacity,
         },
         include: TRIP_INCLUDE,
       });
     });
 
-    emitFleetEvent('trip_dispatched', {
-      trip,
-    });
-
+    emitFleetEvent('trip_dispatched', { trip });
     emitFleetEvent('trip_status_changed', {
       tripId: trip.id,
       status: trip.status,
@@ -1711,7 +1568,7 @@ export const createTrip = async (req, res) => {
 
     return res.status(201).json({
       message: 'Trip successfully dispatched!',
-      trip,
+      trip: withVanQrToken(trip),
     });
   } catch (error) {
     return handleError(
@@ -1724,12 +1581,6 @@ export const createTrip = async (req, res) => {
 };
 
 // ─── Public live trips ───────────────────────────────────────────────────────
-
-/*
- * Returns the start and end of the current calendar day in Asia/Manila.
- * Database DateTime values are stored as UTC instants, so the Manila
- * midnight is converted to the corresponding UTC timestamp.
- */
 function getManilaDayRange(referenceDate = new Date()) {
   const parts = new Intl.DateTimeFormat('en-US', {
     timeZone: 'Asia/Manila',
@@ -1739,11 +1590,8 @@ function getManilaDayRange(referenceDate = new Date()) {
   }).formatToParts(referenceDate);
 
   const values = {};
-
   for (const part of parts) {
-    if (part.type !== 'literal') {
-      values[part.type] = Number(part.value);
-    }
+    if (part.type !== 'literal') values[part.type] = Number(part.value);
   }
 
   const manilaMidnightAsUtc = Date.UTC(
@@ -1752,76 +1600,37 @@ function getManilaDayRange(referenceDate = new Date()) {
     values.day,
   );
 
-  // The Philippines uses UTC+8.
-  const start = new Date(
-    manilaMidnightAsUtc - 8 * 60 * 60 * 1000,
-  );
+  const start = new Date(manilaMidnightAsUtc - 8 * 60 * 60 * 1000);
+  const end = new Date(start.getTime() + 24 * 60 * 60 * 1000);
 
-  const end = new Date(
-    start.getTime() + 24 * 60 * 60 * 1000,
-  );
-
-  return {
-    start,
-    end,
-  };
+  return { start, end };
 }
 
 export const getLiveTrips = async (req, res) => {
   try {
-    // Release any old FIFO queue records so public tracking also reflects
-    // the new simultaneous terminal boarding behavior.
-    const legacyActivated = await prisma.$transaction((tx) =>
-      activateLegacyQueuedReturns(tx),
-    );
-
-    broadcastActivatedLegacyTrips(legacyActivated);
-
     const { start, end } = getManilaDayRange();
 
+    // Read-only endpoint: no legacy migration or other database writes here.
     const trips = await prisma.trip.findMany({
       where: {
         OR: [
-          // Always show trips that are still active, even if they started
-          // before today's Manila calendar date.
           {
             status: {
               notIn: ['COMPLETED', 'CANCELLED'],
             },
           },
-
-          // Also show completed trips from the current Manila day.
-          // The scheduled, departure, and arrival timestamps are checked
-          // so trips that finish after midnight are still represented.
           {
             status: 'COMPLETED',
             OR: [
-              {
-                scheduledTime: {
-                  gte: start,
-                  lt: end,
-                },
-              },
-              {
-                actualDeparture: {
-                  gte: start,
-                  lt: end,
-                },
-              },
-              {
-                actualArrival: {
-                  gte: start,
-                  lt: end,
-                },
-              },
+              { scheduledTime: { gte: start, lt: end } },
+              { actualDeparture: { gte: start, lt: end } },
+              { actualArrival: { gte: start, lt: end } },
             ],
           },
         ],
       },
       include: TRIP_INCLUDE,
-      orderBy: {
-        scheduledTime: 'desc',
-      },
+      orderBy: { scheduledTime: 'desc' },
     });
 
     return res.status(200).json(
@@ -1832,7 +1641,6 @@ export const getLiveTrips = async (req, res) => {
     );
   } catch (error) {
     console.error('[getLiveTrips]', error);
-
     return res.status(500).json({
       error: 'Failed to fetch live dispatch data.',
     });
