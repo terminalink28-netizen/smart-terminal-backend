@@ -77,14 +77,32 @@ model User {
   requestedMunicipalityId String?
   requestedCooperativeId  String?
 
-  requestedMunicipality Municipality? @relation("UserRequestedMunicipality", fields: [requestedMunicipalityId], references: [id], onDelete: SetNull, onUpdate: Cascade)
-  requestedCooperative  Cooperative?  @relation("UserRequestedCooperative", fields: [requestedCooperativeId], references: [id], onDelete: SetNull, onUpdate: Cascade)
+  requestedMunicipality Municipality? @relation(
+    "UserRequestedMunicipality",
+    fields: [requestedMunicipalityId],
+    references: [id],
+    onDelete: SetNull,
+    onUpdate: Cascade
+  )
 
-  tripsAsDriver Trip[]              @relation("TripDriver")
+  requestedCooperative Cooperative? @relation(
+    "UserRequestedCooperative",
+    fields: [requestedCooperativeId],
+    references: [id],
+    onDelete: SetNull,
+    onUpdate: Cascade
+  )
+
+  tripsAsDriver Trip[] @relation("TripDriver")
+
   statusUpdates TripStatusHistory[] @relation("RecordedBy")
-  qrScans       QrScanLog[]         @relation("ScannedBy")
+
+  qrScans QrScanLog[] @relation("ScannedBy")
 
   attendanceScans Attendance[] @relation("AttendanceScannedBy")
+
+  // Historical attendance CSV imports made by this user.
+  importedAttendanceRecords ImportedAttendance[] @relation("ImportedAttendanceImportedBy")
 
   @@index([role, isActive])
   @@index([approvalStatus])
@@ -97,12 +115,12 @@ model User {
 // =====================================================
 
 model Cooperative {
-  id        String   @id @default(uuid())
-  name      String   @unique
-  acronym        String? @unique
+  id             String   @id @default(uuid())
+  name           String   @unique
+  acronym        String?  @unique
   registeredBase String?
-  createdAt DateTime @default(now())
-  isActive  Boolean  @default(true)
+  createdAt      DateTime @default(now())
+  isActive       Boolean  @default(true)
 
   // Approved/home cooperative of each van.
   vans Van[]
@@ -111,7 +129,8 @@ model Cooperative {
   queuedTrips Trip[] @relation("TripQueueCooperative")
 
   municipalities CooperativeMunicipality[]
-  queueEntries   QueueEntry[]
+
+  queueEntries QueueEntry[]
 
   requestedDrivers User[] @relation("UserRequestedCooperative")
 }
@@ -142,8 +161,19 @@ model CooperativeMunicipality {
   municipalityId String
   createdAt      DateTime @default(now())
 
-  cooperative  Cooperative @relation(fields: [cooperativeId], references: [id], onDelete: Cascade, onUpdate: Cascade)
-  municipality Municipality @relation(fields: [municipalityId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  cooperative Cooperative @relation(
+    fields: [cooperativeId],
+    references: [id],
+    onDelete: Cascade,
+    onUpdate: Cascade
+  )
+
+  municipality Municipality @relation(
+    fields: [municipalityId],
+    references: [id],
+    onDelete: Cascade,
+    onUpdate: Cascade
+  )
 
   @@unique([cooperativeId, municipalityId])
   @@index([municipalityId])
@@ -161,10 +191,14 @@ model Van {
   cooperativeId String?
 
   cooperative Cooperative? @relation(fields: [cooperativeId], references: [id])
-  driver      User?        @relation("DriverVan")
 
-  trips      Trip[]
-  qrScans    QrScanLog[]
+  driver User? @relation("DriverVan")
+
+  trips Trip[]
+
+  qrScans QrScanLog[]
+
+  // QR-scanned terminal attendance records.
   attendance Attendance[]
 
   @@index([status])
@@ -205,21 +239,32 @@ model Trip {
   availableSeats Int?
   totalSeats     Int?
 
-  // Legacy field retained during queue migration.
+  // Cooperative queue assigned to this return trip.
+  // Kept for compatibility with the existing application.
   queueCooperativeId String?
 
   route Route @relation(fields: [routeId], references: [id])
-  van   Van   @relation(fields: [vanId], references: [id])
+
+  van Van @relation(fields: [vanId], references: [id])
 
   driver User @relation("TripDriver", fields: [driverId], references: [id])
 
-  queueCooperative Cooperative? @relation("TripQueueCooperative", fields: [queueCooperativeId], references: [id])
+  queueCooperative Cooperative? @relation(
+    "TripQueueCooperative",
+    fields: [queueCooperativeId],
+    references: [id]
+  )
 
   statusHistory TripStatusHistory[]
-  gpsTelemetry  GpsTelemetry[]
-  qrScans       QrScanLog[]
 
+  gpsTelemetry GpsTelemetry[]
+
+  qrScans QrScanLog[]
+
+  // One queue entry per trip.
   queueEntry QueueEntry?
+
+  // One QR attendance record per trip.
   attendance Attendance?
 
   @@index([status])
@@ -232,7 +277,6 @@ model Trip {
 // =====================================================
 // QUEUE ENTRY
 // Independent departure priority per cooperative.
-// All vans can board concurrently.
 // =====================================================
 
 model QueueEntry {
@@ -244,17 +288,29 @@ model QueueEntry {
   departedAt    DateTime?
   cancelledAt   DateTime?
 
-  trip        Trip        @relation(fields: [tripId], references: [id], onDelete: Restrict, onUpdate: Cascade)
-  cooperative Cooperative @relation(fields: [cooperativeId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  trip Trip @relation(
+    fields: [tripId],
+    references: [id],
+    onDelete: Restrict,
+    onUpdate: Cascade
+  )
+
+  cooperative Cooperative @relation(
+    fields: [cooperativeId],
+    references: [id],
+    onDelete: Restrict,
+    onUpdate: Cascade
+  )
 
   @@index([cooperativeId, queueNumber])
   @@index([cooperativeId, departedAt, cancelledAt])
+  @@index([cooperativeId, queuedAt])
 }
 
 // =====================================================
-// ATTENDANCE
+// QR ATTENDANCE
 // One terminal attendance record per trip.
-// QrScanLog retains individual scan history.
+// Created by dispatcher QR scans only.
 // =====================================================
 
 model Attendance {
@@ -265,12 +321,88 @@ model Attendance {
   checkInAt   DateTime @default(now())
   checkOutAt  DateTime?
 
-  trip      Trip @relation(fields: [tripId], references: [id], onDelete: Restrict, onUpdate: Cascade)
-  van       Van  @relation(fields: [vanId], references: [id], onDelete: Restrict, onUpdate: Cascade)
-  scannedBy User @relation("AttendanceScannedBy", fields: [scannedById], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  trip Trip @relation(
+    fields: [tripId],
+    references: [id],
+    onDelete: Restrict,
+    onUpdate: Cascade
+  )
+
+  van Van @relation(
+    fields: [vanId],
+    references: [id],
+    onDelete: Restrict,
+    onUpdate: Cascade
+  )
+
+  scannedBy User @relation(
+    "AttendanceScannedBy",
+    fields: [scannedById],
+    references: [id],
+    onDelete: Restrict,
+    onUpdate: Cascade
+  )
 
   @@index([vanId])
   @@index([checkInAt])
+  @@index([checkOutAt])
+}
+
+// =====================================================
+// IMPORTED HISTORICAL ATTENDANCE
+//
+// These records come from CSV uploads.
+// They are intentionally separate from QR Attendance.
+//
+// Importing historical records must NOT:
+// - create or modify trips
+// - create queue entries
+// - change van status
+// - change trip status
+// - affect FIFO queue priority
+// =====================================================
+
+model ImportedAttendance {
+  id String @id @default(dbgenerated("gen_random_uuid()::text"))
+
+  // Snapshot values from the uploaded CSV.
+  // These are strings rather than relations because historical
+  // names and plate numbers may no longer match current records.
+  vanPlate       String
+  driverName     String?
+  cooperativeName String
+
+  checkInAt  DateTime
+  checkOutAt DateTime?
+
+  notes String?
+
+  // Unique key generated by the backend from normalized CSV row data.
+  // Prevents the same historical row from being imported repeatedly.
+  importKey String @unique
+
+  // Optional identifier shared by rows from the same CSV upload.
+  importBatchId String?
+
+  // User who uploaded the historical record.
+  importedById String?
+
+  importedAt DateTime @default(now())
+
+  importedBy User? @relation(
+    "ImportedAttendanceImportedBy",
+    fields: [importedById],
+    references: [id],
+    onDelete: SetNull,
+    onUpdate: Cascade
+  )
+
+  @@index([checkInAt])
+  @@index([checkOutAt])
+  @@index([vanPlate])
+  @@index([cooperativeName])
+  @@index([importBatchId])
+  @@index([importedAt])
 }
 
 // =====================================================
@@ -284,8 +416,13 @@ model TripStatusHistory {
   recordedById String?
   timestamp    DateTime   @default(now())
 
-  trip       Trip  @relation(fields: [tripId], references: [id])
-  recordedBy User? @relation("RecordedBy", fields: [recordedById], references: [id])
+  trip Trip @relation(fields: [tripId], references: [id])
+
+  recordedBy User? @relation(
+    "RecordedBy",
+    fields: [recordedById],
+    references: [id]
+  )
 
   @@index([tripId, timestamp])
 }
@@ -311,6 +448,7 @@ model GpsTelemetry {
 
 // =====================================================
 // QR SCAN LOG
+// Stores individual QR scan actions.
 // =====================================================
 
 model QrScanLog {
@@ -321,12 +459,19 @@ model QrScanLog {
   action      String
   timestamp   DateTime @default(now())
 
-  trip      Trip @relation(fields: [tripId], references: [id])
-  van       Van  @relation(fields: [vanId], references: [id])
-  scannedBy User @relation("ScannedBy", fields: [scannedById], references: [id])
+  trip Trip @relation(fields: [tripId], references: [id])
+
+  van Van @relation(fields: [vanId], references: [id])
+
+  scannedBy User @relation(
+    "ScannedBy",
+    fields: [scannedById],
+    references: [id]
+  )
 
   @@index([tripId, timestamp])
   @@index([vanId])
+  @@index([scannedById, timestamp])
 }
 
 // =====================================================
