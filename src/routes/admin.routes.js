@@ -1,4 +1,3 @@
-
 import express from 'express';
 
 import {
@@ -13,6 +12,7 @@ import {
   getPendingDrivers,
   approveDriver,
   rejectDriver,
+  getMunicipalities,
   getCooperatives,
   createCooperative,
   updateCooperative,
@@ -48,6 +48,7 @@ router.patch('/vans/:id', updateVan);
 router.delete('/vans/:id', deleteVan);
 
 // Cooperative management
+router.get('/municipalities', getMunicipalities);
 router.get('/cooperatives', getCooperatives);
 router.post('/cooperatives', createCooperative);
 router.patch('/cooperatives/:id', updateCooperative);
