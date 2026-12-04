@@ -1,4 +1,3 @@
-// src/routes/trip.routes.js
 import express from 'express';
 import {
   getLiveTrips,
@@ -16,24 +15,23 @@ import { requireAuth, requireRoles } from '../middleware/auth.middleware.js';
 
 const router = express.Router();
 
-// ─── Public Routes ───
+// Public live tracking.
 router.get('/live', getLiveTrips);
 
-// ─── Dispatcher & Admin Routes ───
+// Dispatcher/admin operations.
 router.get('/dispatch-resources', requireAuth, requireRoles(['ADMIN', 'DISPATCHER']), getDispatchResources);
 router.post('/dispatch', requireAuth, requireRoles(['ADMIN', 'DISPATCHER']), createTrip);
 router.get('/terminal', requireAuth, requireRoles(['ADMIN', 'DISPATCHER']), getTerminalVans);
+router.post('/qr-scan', requireAuth, requireRoles(['ADMIN', 'DISPATCHER']), handleQrScan);
 
-// ─── Driver Routes ───
+// Driver operations.
 router.get('/my-trips', requireAuth, requireRoles(['DRIVER']), getMyTrips);
 router.post('/self-start', requireAuth, requireRoles(['DRIVER']), selfStartTrip);
 router.post('/location', requireAuth, requireRoles(['DRIVER']), updateDriverLocation);
-
-// ─── Driver: persist seat counts on the active trip ───
 router.patch('/:id/seats', requireAuth, requireRoles(['DRIVER']), updateTripSeats);
+router.patch('/:id/status', requireAuth, requireRoles(['DRIVER']), updateTripStatus);
 
-// ─── Shared Status Updates ───
-router.patch('/:id/status', requireAuth, updateTripStatus);
-router.post('/qr-scan', requireAuth, handleQrScan);
+// Manual queue assignment is deliberately not exposed. Terminal check-in
+// uses the cooperative already approved on the van record.
 
 export default router;
