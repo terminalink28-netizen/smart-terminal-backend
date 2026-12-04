@@ -25,6 +25,16 @@ const ACTIVE_STATUSES = [
   'DELAYED',
 ];
 
+// Drivers may adjust trip-level capacity while boarding or travelling.
+// Van.capacity remains the permanent, administrator-managed fallback.
+const SEAT_EDITABLE_STATUSES = [
+  'BOARDING',
+  'DEPARTING',
+  'DEPARTED',
+  'ARRIVING',
+  'DELAYED',
+];
+
 const VALID_TRANSITIONS = {
   BOARDING: ['DEPARTING', 'DELAYED', 'CANCELLED'],
   DEPARTING: ['DEPARTED', 'DELAYED', 'CANCELLED'],
@@ -158,9 +168,8 @@ function broadcastStopTracking(tripId, driverId) {
 }
 
 async function acquireAdvisoryLock(tx, key) {
-  // pg_advisory_xact_lock returns PostgreSQL's `void` type. Selecting that
-  // value directly makes Prisma 7's PostgreSQL adapter fail to deserialize
-  // the result. Keep the lock call in a subquery and return only an integer.
+  // pg_advisory_xact_lock returns PostgreSQL's `void` type. Keep the lock
+  // call in a subquery and return only an integer for Prisma 7's pg adapter.
   await tx.$queryRaw`
     SELECT 1::int AS locked
     FROM (
@@ -671,27 +680,27 @@ export const updateDriverLocation = async (req, res) => {
   }
 };
 
-// ─── Persist seat availability ───────────────────────────────────────────────
-// The van record is the capacity authority. Drivers may update available seats,
-// but cannot change Van.capacity or send a stale update from the previous leg.
+// ─── Persist temporary trip seat availability and capacity ───────────────────
+// Trip.totalSeats is the temporary capacity for this active trip. The permanent
+// Van.capacity is never changed and is restored to the trip when the trip ends.
 export const updateTripSeats = async (req, res) => {
   try {
     assertDriver(req);
 
     const { id } = req.params;
-    const { availableSeats, direction } = req.body ?? {};
+    const { availableSeats, totalSeats, direction } = req.body ?? {};
     const userId = req.user.id;
 
     if (typeof availableSeats !== 'number' || !Number.isInteger(availableSeats)) {
-      return res.status(400).json({
-        error: 'availableSeats must be a whole number.',
-      });
+      throw new HttpError(400, 'availableSeats must be a whole number.');
+    }
+
+    if (typeof totalSeats !== 'number' || !Number.isInteger(totalSeats)) {
+      throw new HttpError(400, 'totalSeats must be a whole number.');
     }
 
     if (!['OUTBOUND', 'RETURN'].includes(direction)) {
-      return res.status(400).json({
-        error: 'The current trip direction is required when saving seats.',
-      });
+      throw new HttpError(400, 'The current trip direction is required when saving seats.');
     }
 
     const preflight = await prisma.trip.findUnique({
@@ -700,10 +709,11 @@ export const updateTripSeats = async (req, res) => {
     });
 
     if (!preflight) {
-      return res.status(404).json({ error: 'Trip not found.' });
+      throw new HttpError(404, 'Trip not found.');
     }
 
     const result = await prisma.$transaction(async (tx) => {
+      // The same lock serializes seat changes, QR check-in and trip completion.
       await lockVan(tx, preflight.vanId);
 
       const trip = await tx.trip.findUnique({
@@ -730,26 +740,54 @@ export const updateTripSeats = async (req, res) => {
         );
       }
 
-      if (trip.status !== 'BOARDING') {
+      if (!SEAT_EDITABLE_STATUSES.includes(trip.status)) {
         throw new HttpError(
           409,
-          'Seat availability can only be changed while the van is boarding.',
+          'Trip capacity and available seats can only be changed while boarding or travelling.',
         );
       }
 
-      const capacity = Number(trip.van?.capacity);
-
-      if (!Number.isInteger(capacity) || capacity < 1 || capacity > 100) {
+      const registeredCapacity = Number(trip.van?.capacity);
+      if (
+        !Number.isInteger(registeredCapacity) ||
+        registeredCapacity < 1 ||
+        registeredCapacity > 100
+      ) {
         throw new HttpError(
           409,
           'The registered van capacity is invalid. Ask an administrator to correct it.',
         );
       }
 
-      if (availableSeats < 0 || availableSeats > capacity) {
+      if (totalSeats < 1 || totalSeats > registeredCapacity) {
         throw new HttpError(
           400,
-          `availableSeats must be between 0 and the registered capacity (${capacity}).`,
+          `Temporary capacity must be between 1 and the van's registered capacity (${registeredCapacity}).`,
+        );
+      }
+
+      if (availableSeats < 0 || availableSeats > totalSeats) {
+        throw new HttpError(
+          400,
+          `Available seats must be between 0 and the temporary capacity (${totalSeats}).`,
+        );
+      }
+
+      // Preserve the number of passengers already counted as aboard. A driver
+      // may lower the temporary capacity only when the new value still covers
+      // those occupied seats. The permanent Van.capacity remains unchanged.
+      const oldTotal = Number.isInteger(trip.totalSeats) && trip.totalSeats > 0
+        ? trip.totalSeats
+        : registeredCapacity;
+      const oldAvailable = Number.isInteger(trip.availableSeats)
+        ? Math.min(oldTotal, Math.max(0, trip.availableSeats))
+        : oldTotal;
+      const occupiedSeats = oldTotal - oldAvailable;
+
+      if (totalSeats < occupiedSeats) {
+        throw new HttpError(
+          409,
+          `Capacity cannot be reduced below ${occupiedSeats} occupied seat${occupiedSeats === 1 ? '' : 's'}.`,
         );
       }
 
@@ -757,11 +795,12 @@ export const updateTripSeats = async (req, res) => {
         where: { id },
         data: {
           availableSeats,
-          totalSeats: capacity,
+          totalSeats,
         },
         select: {
           id: true,
           direction: true,
+          status: true,
           availableSeats: true,
           totalSeats: true,
         },
@@ -890,9 +929,22 @@ export const updateTripStatus = async (req, res) => {
       }
 
       // Completion marks the driver's arrival back at the municipality.
-      // Terminal check-in/check-out timestamps remain preserved in Attendance.
+      // Restore the trip's temporary values to the registered Van.capacity.
+      // Van.capacity itself is never edited by the driver.
       if (newStatus === 'COMPLETED') {
         data.actualArrival = now;
+      }
+
+      if (['COMPLETED', 'CANCELLED'].includes(newStatus)) {
+        const registeredCapacity = Number(trip.van?.capacity);
+        if (
+          Number.isInteger(registeredCapacity) &&
+          registeredCapacity >= 1 &&
+          registeredCapacity <= 100
+        ) {
+          data.totalSeats = registeredCapacity;
+          data.availableSeats = registeredCapacity;
+        }
       }
 
       const updated = await tx.trip.update({
@@ -1113,13 +1165,27 @@ export const handleQrScan = async (req, res) => {
           );
         }
 
-        const capacity = Number(van.capacity);
-        if (!Number.isInteger(capacity) || capacity < 1 || capacity > 100) {
+        const registeredCapacity = Number(van.capacity);
+        if (
+          !Number.isInteger(registeredCapacity) ||
+          registeredCapacity < 1 ||
+          registeredCapacity > 100
+        ) {
           throw new HttpError(
             409,
             `${van.plateNumber} has an invalid registered capacity. Ask an administrator to correct it.`,
           );
         }
+
+        // Keep any driver-selected temporary capacity for the return leg.
+        // Everyone from the outbound leg has alighted, so all seats become free.
+        const currentTripCapacity = Number(trip.totalSeats);
+        const temporaryCapacity =
+          Number.isInteger(currentTripCapacity) &&
+          currentTripCapacity >= 1 &&
+          currentTripCapacity <= registeredCapacity
+            ? currentTripCapacity
+            : registeredCapacity;
 
         const existingAttendance = await tx.attendance.findUnique({
           where: { tripId: trip.id },
@@ -1143,8 +1209,8 @@ export const handleQrScan = async (req, res) => {
             direction: 'RETURN',
             queueCooperativeId: van.cooperativeId,
             actualArrival: checkedInAt,
-            availableSeats: capacity,
-            totalSeats: capacity,
+            availableSeats: temporaryCapacity,
+            totalSeats: temporaryCapacity,
           },
           include: TRIP_INCLUDE,
         });
@@ -1228,7 +1294,7 @@ export const handleQrScan = async (req, res) => {
 
     const message = result.kind === 'EXIT'
       ? `${plate} cleared to leave — departed for ${destination}.`
-      : `${plate} checked in under ${result.trip.van?.cooperative?.name ?? 'its cooperative'}. It may board passengers now. Seats reset to ${result.trip.availableSeats}.`;
+      : `${plate} checked in under ${result.trip.van?.cooperative?.name ?? 'its cooperative'}. It may board passengers now. Seats reset to ${result.trip.availableSeats}. Temporary capacity: ${result.trip.totalSeats}.`;
 
     return res.status(200).json({
       message,
