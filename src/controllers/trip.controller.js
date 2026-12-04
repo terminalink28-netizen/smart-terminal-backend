@@ -1273,18 +1273,13 @@ export const selfStartTrip = async (req, res) => {
   try {
     assertDriver(req);
 
-    const { origin, destination } = req.body ?? {};
+    const { origin: requestedOrigin, destination } = req.body ?? {};
 
     if (
-      typeof origin !== 'string' || !origin.trim() ||
-      typeof destination !== 'string' || !destination.trim()
+      destination != null &&
+      (typeof destination !== 'string' ||
+        destination.trim().toLowerCase() !== HOME_TERMINAL_NAME.toLowerCase())
     ) {
-      return res.status(400).json({
-        error: 'origin and destination are required.',
-      });
-    }
-
-    if (destination.trim().toLowerCase() !== HOME_TERMINAL_NAME.toLowerCase()) {
       return res.status(400).json({
         error: `Outbound trips must have ${HOME_TERMINAL_NAME} as their destination.`,
       });
@@ -1294,7 +1289,11 @@ export const selfStartTrip = async (req, res) => {
 
     const driverWithVan = await prisma.user.findUnique({
       where: { id: driverUserId },
-      include: { assignedVan: true },
+      include: {
+        assignedVan: {
+          include: { cooperative: true },
+        },
+      },
     });
 
     if (!driverWithVan?.assignedVan) {
@@ -1314,7 +1313,22 @@ export const selfStartTrip = async (req, res) => {
       });
     }
 
-    const normalizedOrigin = origin.trim();
+    // Use the cooperative's registered base as the outbound origin. The
+    // dashboard no longer asks the driver to select a municipality per trip.
+    const cooperativeBase = van.cooperative?.registeredBase;
+    const normalizedOrigin =
+      typeof requestedOrigin === 'string' && requestedOrigin.trim()
+        ? requestedOrigin.trim()
+        : typeof cooperativeBase === 'string'
+          ? cooperativeBase.trim()
+          : '';
+
+    if (!normalizedOrigin) {
+      return res.status(400).json({
+        error: 'Your cooperative registered base is not configured. Ask the administrator to update it before starting a trip.',
+      });
+    }
+
     const normalizedRouteName = `${normalizedOrigin} → ${HOME_TERMINAL_NAME}`;
 
     const newTrip = await prisma.$transaction(async (tx) => {
