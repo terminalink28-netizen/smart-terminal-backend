@@ -9,6 +9,7 @@ import {
   getLiveLocationsSnapshot,
   ingestLocation,
   clearLiveLocations,
+  clearTripLocation,
 } from '../liveLocations.js';
 
 const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL });
@@ -205,6 +206,40 @@ export function initializeSockets(httpServer) {
         });
       } catch (error) {
         console.error('[socket driver_location]', error);
+      }
+    });
+
+    // A driver may stop sharing without ending the trip. Validate ownership
+    // from the JWT, clear only that driver's unfinished trips, and notify
+    // public maps so the marker is removed while its trip record remains.
+    socket.on('driver_location_stopped', async (payload = {}) => {
+      try {
+        const user = socket.data.user;
+        if (!user || user.role !== 'DRIVER') return;
+
+        const requestedIds = Array.isArray(payload.tripIds)
+          ? [...new Set(payload.tripIds.filter((id) => typeof id === 'string' && id.trim()))].slice(0, 10)
+          : [];
+        if (!requestedIds.length) return;
+
+        const ownedTrips = await prisma.trip.findMany({
+          where: {
+            id: { in: requestedIds },
+            driverId: user.id,
+            status: { notIn: ['COMPLETED', 'CANCELLED'] },
+          },
+          select: { id: true },
+        });
+
+        for (const trip of ownedTrips) {
+          clearTripLocation(trip.id);
+          io.to('map').emit('van_location_removed', {
+            tripId: trip.id,
+            removedAt: Date.now(),
+          });
+        }
+      } catch (error) {
+        console.error('[socket driver_location_stopped]', error);
       }
     });
 
