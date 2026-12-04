@@ -1,26 +1,74 @@
 
-// src/controllers/driver.controller.js
-
-import bcrypt from 'bcrypt';
+import bcrypt from 'bcryptjs';
 import { PrismaClient } from '@prisma/client';
-import pg from 'pg';
+import { Pool } from 'pg';
 import { PrismaPg } from '@prisma/adapter-pg';
 
-const pool = new pg.Pool({
+const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
 });
 
 const adapter = new PrismaPg(pool);
 const prisma = new PrismaClient({ adapter });
 
-const PLATE_RE = /^[A-Z0-9\- ]{4,15}$/i;
-const PHONE_RE = /^[+\d][\d\s-]{6,14}$/;
-const MAX_CONTACT_NUMBERS = 5;
+// GET /api/drivers/registration-options
+// Public endpoint used to populate municipality and cooperative dropdowns.
+export const getRegistrationOptions = async (req, res) => {
+  try {
+    const [municipalities, cooperatives] = await Promise.all([
+      prisma.municipality.findMany({
+        select: {
+          id: true,
+          name: true,
+        },
+        orderBy: {
+          name: 'asc',
+        },
+      }),
 
-// =====================================================
-// DRIVER REGISTRATION
-// =====================================================
+      prisma.cooperative.findMany({
+        where: {
+          isActive: true,
+        },
+        select: {
+          id: true,
+          name: true,
+          municipalities: {
+            select: {
+              municipalityId: true,
+            },
+          },
+        },
+        orderBy: {
+          name: 'asc',
+        },
+      }),
+    ]);
 
+    return res.status(200).json({
+      success: true,
+      municipalities,
+      cooperatives: cooperatives.map((cooperative) => ({
+        id: cooperative.id,
+        name: cooperative.name,
+        municipalityIds: cooperative.municipalities.map(
+          (item) => item.municipalityId
+        ),
+      })),
+    });
+  } catch (error) {
+    console.error('[getRegistrationOptions]', error);
+
+    return res.status(500).json({
+      success: false,
+      error: 'Failed to load registration options.',
+    });
+  }
+};
+
+// POST /api/drivers/register
+// Driver requests a municipality and preferred cooperative.
+// The van's approved cooperative remains NULL until admin approval.
 export const registerDriver = async (req, res) => {
   try {
     const {
@@ -34,121 +82,115 @@ export const registerDriver = async (req, res) => {
       requestedCooperativeId,
     } = req.body;
 
-    // -------------------------------------------------
-    // REQUIRED FIELDS
-    // -------------------------------------------------
-
+    // Required-field validation
     if (
       !name ||
       !driverId ||
       !pin ||
       !contactNumber ||
       !plateNumber ||
-      capacity === undefined ||
-      capacity === null ||
+      !capacity ||
       !requestedMunicipalityId ||
       !requestedCooperativeId
     ) {
       return res.status(400).json({
-        error:
-          'Name, Driver ID, PIN, contact number, plate number, capacity, municipality, and preferred cooperative are required.',
+        success: false,
+        error: 'Please complete all required fields.',
       });
     }
 
-    const cleanedName = String(name).trim();
-    const cleanedDriverId = String(driverId).trim();
-    const cleanedPin = String(pin).trim();
-    const normalizedPlate = String(plateNumber)
-      .trim()
-      .toUpperCase();
-    const normalizedPhone = String(contactNumber).trim();
+    // Normalize values
+    const normalizedName = name.trim();
+    const normalizedDriverId = driverId.trim().toUpperCase();
+    const normalizedPlateNumber = plateNumber.trim().toUpperCase();
+    const normalizedContactNumber = contactNumber.trim();
+    const parsedCapacity = Number(capacity);
 
-    if (!cleanedName || !cleanedDriverId || !cleanedPin) {
+    // Name validation
+    if (normalizedName.length < 2 || normalizedName.length > 100) {
       return res.status(400).json({
-        error: 'Name, Driver ID, and PIN cannot be empty.',
+        success: false,
+        error: 'Name must be between 2 and 100 characters.',
       });
     }
 
-    if (cleanedPin.length < 4 || cleanedPin.length > 12) {
+    // Driver ID validation
+    if (!/^DRV-\d{3,}$/i.test(normalizedDriverId)) {
       return res.status(400).json({
-        error: 'PIN must contain between 4 and 12 characters.',
+        success: false,
+        error: 'Driver ID must use the format DRV-001.',
       });
     }
 
-    // -------------------------------------------------
-    // VALIDATE PLATE NUMBER
-    // -------------------------------------------------
-
-    if (!PLATE_RE.test(normalizedPlate)) {
+    // PIN validation
+    if (!/^\d{4,12}$/.test(String(pin))) {
       return res.status(400).json({
-        error: 'Invalid plate number format.',
+        success: false,
+        error: 'PIN must contain 4 to 12 digits.',
       });
     }
 
-    // -------------------------------------------------
-    // VALIDATE CONTACT NUMBER
-    // -------------------------------------------------
-
-    if (!PHONE_RE.test(normalizedPhone)) {
+    // Philippine mobile number validation
+    if (!/^(\+?63|0)9\d{9}$/.test(normalizedContactNumber)) {
       return res.status(400).json({
-        error: 'Invalid contact number format.',
+        success: false,
+        error: 'Please enter a valid Philippine mobile number.',
       });
     }
 
-    // -------------------------------------------------
-    // VALIDATE VAN CAPACITY
-    // -------------------------------------------------
-
-    const cap = Number(capacity);
-
-    if (!Number.isInteger(cap) || cap < 1 || cap > 30) {
+    // Plate number validation
+    if (!/^[A-Z0-9\- ]{4,15}$/i.test(normalizedPlateNumber)) {
       return res.status(400).json({
-        error: 'Capacity must be a whole number between 1 and 30.',
+        success: false,
+        error: 'Please enter a valid plate number.',
       });
     }
 
-    // -------------------------------------------------
-    // VALIDATE DRIVER'S LICENSE PHOTO
-    // -------------------------------------------------
-
-    if (!req.file || !req.file.path) {
+    // Van capacity validation
+    if (
+      !Number.isInteger(parsedCapacity) ||
+      parsedCapacity < 1 ||
+      parsedCapacity > 30
+    ) {
       return res.status(400).json({
-        error: "A photo of your driver's license is required.",
+        success: false,
+        error: 'Van capacity must be between 1 and 30.',
       });
     }
 
-    // -------------------------------------------------
-    // VALIDATE MUNICIPALITY
-    // -------------------------------------------------
+    // License photo validation
+    if (!req.file) {
+      return res.status(400).json({
+        success: false,
+        error: 'Please upload your driver license photo.',
+      });
+    }
 
+    // Verify municipality exists
     const municipality = await prisma.municipality.findUnique({
       where: {
-        id: String(requestedMunicipalityId).trim(),
+        id: requestedMunicipalityId,
       },
       select: {
         id: true,
-        name: true,
       },
     });
 
     if (!municipality) {
       return res.status(400).json({
+        success: false,
         error: 'Selected municipality does not exist.',
       });
     }
 
-    // -------------------------------------------------
-    // VALIDATE COOPERATIVE
-    // It must be active and serve the selected municipality.
-    // -------------------------------------------------
-
+    // Verify cooperative is active and serves selected municipality
     const cooperative = await prisma.cooperative.findFirst({
       where: {
-        id: String(requestedCooperativeId).trim(),
+        id: requestedCooperativeId,
         isActive: true,
         municipalities: {
           some: {
-            municipalityId: municipality.id,
+            municipalityId: requestedMunicipalityId,
           },
         },
       },
@@ -160,272 +202,246 @@ export const registerDriver = async (req, res) => {
 
     if (!cooperative) {
       return res.status(400).json({
-        error:
-          'The selected cooperative is inactive or does not serve your selected municipality.',
+        success: false,
+        error: 'Selected cooperative is not available in that municipality.',
       });
     }
 
-    // -------------------------------------------------
-    // CHECK EXISTING DRIVER ID
-    // -------------------------------------------------
-
-    const existingDriverId = await prisma.user.findUnique({
+    // Check whether driver ID is already registered
+    const existingDriver = await prisma.user.findFirst({
       where: {
-        driverId: cleanedDriverId,
+        driverId: normalizedDriverId,
+      },
+      select: {
+        id: true,
       },
     });
 
-    if (existingDriverId) {
+    if (existingDriver) {
       return res.status(409).json({
-        error: 'That Driver ID is already registered.',
+        success: false,
+        error: 'This Driver ID is already registered.',
       });
     }
 
-    // -------------------------------------------------
-    // CHECK EXISTING VAN PLATE
-    // -------------------------------------------------
-
-    const existingPlate = await prisma.van.findUnique({
+    // Check whether plate number is already registered
+    const existingVan = await prisma.van.findFirst({
       where: {
-        plateNumber: normalizedPlate,
+        plateNumber: normalizedPlateNumber,
+      },
+      select: {
+        id: true,
       },
     });
 
-    if (existingPlate) {
+    if (existingVan) {
       return res.status(409).json({
-        error: 'That plate number is already registered.',
+        success: false,
+        error: 'This plate number is already registered.',
       });
     }
 
-    // -------------------------------------------------
-    // HASH PIN
-    // -------------------------------------------------
+    // Hash the driver's PIN
+    const saltRounds = 10;
+    const pinHash = await bcrypt.hash(String(pin), saltRounds);
 
-    const pinHash = await bcrypt.hash(cleanedPin, 10);
-
-    // -------------------------------------------------
-    // CREATE VAN AND DRIVER
-    // -------------------------------------------------
-
-    const newDriver = await prisma.$transaction(async (tx) => {
-      // IMPORTANT:
-      // Do not assign cooperativeId here.
-      // The actual cooperative is assigned by an admin
-      // after reviewing and approving the application.
-
+    // Use a transaction so the van and driver are created together
+    const result = await prisma.$transaction(async (tx) => {
       const van = await tx.van.create({
         data: {
-          plateNumber: normalizedPlate,
-          capacity: cap,
+          plateNumber: normalizedPlateNumber,
+          capacity: parsedCapacity,
           status: 'IDLE',
+
+          // Do not assign the approved cooperative here.
+          // Admin must confirm the cooperative during approval.
           cooperativeId: null,
         },
       });
 
-      return tx.user.create({
+      const driver = await tx.user.create({
         data: {
-          name: cleanedName,
-          role: 'DRIVER',
-          driverId: cleanedDriverId,
-
-          contactNumber: normalizedPhone,
-          contactNumbers: [normalizedPhone],
-
+          name: normalizedName,
+          driverId: normalizedDriverId,
           pinHash,
+          contactNumber: normalizedContactNumber,
+
+          role: 'DRIVER',
+          approvalStatus: 'PENDING',
+          isActive: true,
 
           licensePhotoUrl: req.file.path,
 
+          requestedMunicipalityId,
+          requestedCooperativeId,
+
           assignedVanId: van.id,
-
-          requestedMunicipalityId: municipality.id,
-          requestedCooperativeId: cooperative.id,
-
-          isActive: true,
-          approvalStatus: 'PENDING',
         },
-
         select: {
           id: true,
           name: true,
           driverId: true,
           role: true,
-
-          contactNumber: true,
-          contactNumbers: true,
-
-          licensePhotoUrl: true,
-
           approvalStatus: true,
-
+          contactNumber: true,
           requestedMunicipality: {
             select: {
               id: true,
               name: true,
             },
           },
-
           requestedCooperative: {
             select: {
               id: true,
               name: true,
             },
           },
-
-          createdAt: true,
-
           assignedVan: {
             select: {
               id: true,
               plateNumber: true,
               capacity: true,
-              cooperativeId: true,
+              status: true,
             },
           },
+          createdAt: true,
         },
       });
+
+      return driver;
     });
 
     return res.status(201).json({
       success: true,
-
-      message:
-        'Registration submitted successfully. An administrator will review your application and confirm your cooperative assignment.',
-
-      driver: newDriver,
+      message: 'Driver registration submitted successfully. Please wait for admin approval.',
+      driver: result,
     });
   } catch (error) {
-    console.error('[Driver Registration Error]', error);
+    console.error('[registerDriver]', error);
 
     if (error.code === 'P2002') {
       return res.status(409).json({
+        success: false,
         error: 'Driver ID or plate number is already registered.',
       });
     }
 
     if (error.code === 'P2003') {
       return res.status(400).json({
-        error: 'Invalid municipality, cooperative, or related record.',
+        success: false,
+        error: 'Invalid municipality or cooperative selection.',
       });
     }
 
     return res.status(500).json({
-      error: 'Failed to submit registration.',
+      success: false,
+      error: 'Driver registration failed. Please try again.',
     });
   }
 };
 
-// =====================================================
-// GET DRIVER CONTACT NUMBERS
-// =====================================================
-
+// GET /api/drivers/me/contact-numbers
 export const getMyContactNumbers = async (req, res) => {
   try {
-    const user = await prisma.user.findUnique({
-      where: {
-        id: req.user.id,
-      },
+    const userId = req.user.id;
 
+    const driver = await prisma.user.findUnique({
+      where: {
+        id: userId,
+      },
       select: {
-        contactNumber: true,
         contactNumbers: true,
       },
     });
 
-    if (!user) {
+    if (!driver) {
       return res.status(404).json({
-        error: 'Driver not found.',
+        success: false,
+        error: 'Driver account not found.',
       });
     }
 
-    // Prefer the array.
-    // Fall back to the old singular field for legacy accounts.
-
-    let numbers = Array.isArray(user.contactNumbers)
-      ? user.contactNumbers
-      : [];
-
-    if (numbers.length === 0 && user.contactNumber) {
-      numbers = [user.contactNumber];
-    }
-
     return res.status(200).json({
-      contactNumbers: numbers,
+      success: true,
+      contactNumbers: driver.contactNumbers || [],
     });
   } catch (error) {
     console.error('[getMyContactNumbers]', error);
 
     return res.status(500).json({
+      success: false,
       error: 'Failed to load contact numbers.',
     });
   }
 };
 
-// =====================================================
-// UPDATE DRIVER CONTACT NUMBERS
-// =====================================================
-
+// PATCH /api/drivers/me/contact-numbers
 export const updateMyContactNumbers = async (req, res) => {
   try {
+    const userId = req.user.id;
     const { contactNumbers } = req.body;
 
     if (!Array.isArray(contactNumbers)) {
       return res.status(400).json({
-        error: 'contactNumbers must be an array.',
+        success: false,
+        error: 'Contact numbers must be provided as an array.',
       });
     }
 
-    const cleaned = contactNumbers
-      .map((number) => String(number ?? '').trim())
-      .filter((number) => number.length > 0);
-
-    if (cleaned.length > MAX_CONTACT_NUMBERS) {
+    if (contactNumbers.length > 5) {
       return res.status(400).json({
-        error: `Maximum of ${MAX_CONTACT_NUMBERS} contact numbers allowed.`,
+        success: false,
+        error: 'You can save a maximum of 5 contact numbers.',
       });
     }
 
-    // Reject duplicate numbers.
+    const normalizedNumbers = contactNumbers.map((number) =>
+      String(number).trim()
+    );
 
-    const deduped = Array.from(new Set(cleaned));
+    const invalidNumber = normalizedNumbers.some(
+      (number) => !/^(\+?63|0)9\d{9}$/.test(number)
+    );
 
-    if (deduped.length !== cleaned.length) {
+    if (invalidNumber) {
       return res.status(400).json({
-        error: 'Duplicate numbers are not allowed.',
+        success: false,
+        error: 'One or more contact numbers are invalid.',
       });
     }
 
-    // Validate every number.
+    const uniqueNumbers = [...new Set(normalizedNumbers)];
 
-    for (const number of deduped) {
-      if (!PHONE_RE.test(number)) {
-        return res.status(400).json({
-          error: `Invalid phone number: ${number}`,
-        });
-      }
-    }
-
-    // Keep the old singular field synchronized.
-
-    await prisma.user.update({
+    const updatedDriver = await prisma.user.update({
       where: {
-        id: req.user.id,
+        id: userId,
       },
-
       data: {
-        contactNumbers: deduped,
-        contactNumber: deduped[0] ?? null,
+        contactNumbers: uniqueNumbers,
+      },
+      select: {
+        contactNumbers: true,
       },
     });
 
     return res.status(200).json({
       success: true,
-      contactNumbers: deduped,
+      message: 'Contact numbers updated successfully.',
+      contactNumbers: updatedDriver.contactNumbers,
     });
   } catch (error) {
     console.error('[updateMyContactNumbers]', error);
 
+    if (error.code === 'P2025') {
+      return res.status(404).json({
+        success: false,
+        error: 'Driver account not found.',
+      });
+    }
+
     return res.status(500).json({
-      error: 'Failed to save contact numbers.',
+      success: false,
+      error: 'Failed to update contact numbers.',
     });
   }
 };
