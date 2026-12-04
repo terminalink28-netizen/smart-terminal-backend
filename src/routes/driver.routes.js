@@ -5,6 +5,7 @@ import express from 'express';
 
 import {
   registerDriver,
+  getRegistrationOptions,
   getMyContactNumbers,
   updateMyContactNumbers,
 } from '../controllers/driver.controller.js';
@@ -17,6 +18,15 @@ import {
 } from '../middleware/auth.middleware.js';
 
 const router = express.Router();
+
+// =====================================================
+// PUBLIC: REGISTRATION OPTIONS
+// =====================================================
+
+router.get(
+  '/registration-options',
+  getRegistrationOptions
+);
 
 // =====================================================
 // PUBLIC: DRIVER REGISTRATION
