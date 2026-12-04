@@ -397,7 +397,10 @@ export const getAuditLogs = async (req, res) => {
 export const getPendingDrivers = async (req, res) => {
   try {
     const pending = await prisma.user.findMany({
-      where: { role: 'DRIVER', approvalStatus: 'PENDING' },
+      where: {
+        role: 'DRIVER',
+        approvalStatus: 'PENDING',
+      },
       select: {
         id: true,
         name: true,
@@ -405,40 +408,203 @@ export const getPendingDrivers = async (req, res) => {
         contactNumber: true,
         licensePhotoUrl: true,
         createdAt: true,
-        assignedVan: { select: { id: true, plateNumber: true } },
+        requestedMunicipalityId: true,
+        requestedCooperativeId: true,
+
+        requestedMunicipality: {
+          select: {
+            id: true,
+            name: true,
+          },
+        },
+
+        requestedCooperative: {
+          select: {
+            id: true,
+            name: true,
+            isActive: true,
+          },
+        },
+
+        assignedVan: {
+          select: {
+            id: true,
+            plateNumber: true,
+            capacity: true,
+            cooperativeId: true,
+          },
+        },
       },
-      orderBy: { createdAt: 'asc' },
+      orderBy: {
+        createdAt: 'asc',
+      },
     });
+
     return res.status(200).json(pending);
   } catch (error) {
-    return sendError(res, error, 'Get Pending Drivers Error', 'Failed to load pending driver applications.');
+    return sendError(
+      res,
+      error,
+      'Get Pending Drivers Error',
+      'Failed to load pending driver applications.',
+    );
   }
 };
 
 export const approveDriver = async (req, res) => {
   try {
-    const existing = await prisma.user.findUnique({
-      where: { id: req.params.id },
-      select: { id: true, role: true },
-    });
-    if (!existing || existing.role !== 'DRIVER') throw new HttpError(404, 'Driver not found.');
+    const { cooperativeId } = req.body;
 
-    const updated = await prisma.user.update({
-      where: { id: existing.id },
-      data: { approvalStatus: 'APPROVED', rejectionReason: null },
-      select: { id: true, name: true, driverId: true, approvalStatus: true },
+    if (
+      typeof cooperativeId !== 'string' ||
+      !cooperativeId.trim()
+    ) {
+      throw new HttpError(
+        400,
+        'Select the cooperative that will be assigned to this driver.',
+      );
+    }
+
+    const result = await prisma.$transaction(async (tx) => {
+      const driver = await tx.user.findUnique({
+        where: {
+          id: req.params.id,
+        },
+        select: {
+          id: true,
+          name: true,
+          driverId: true,
+          role: true,
+          approvalStatus: true,
+          requestedMunicipalityId: true,
+          assignedVanId: true,
+        },
+      });
+
+      if (!driver || driver.role !== 'DRIVER') {
+        throw new HttpError(404, 'Driver not found.');
+      }
+
+      if (driver.approvalStatus !== 'PENDING') {
+        throw new HttpError(
+          400,
+          'This driver application has already been processed.',
+        );
+      }
+
+      if (!driver.assignedVanId) {
+        throw new HttpError(
+          400,
+          'This driver has no registered van assigned.',
+        );
+      }
+
+      if (!driver.requestedMunicipalityId) {
+        throw new HttpError(
+          400,
+          'The driver has no requested municipality. Review the application first.',
+        );
+      }
+
+      const cooperative = await tx.cooperative.findFirst({
+        where: {
+          id: cooperativeId.trim(),
+          isActive: true,
+          municipalities: {
+            some: {
+              municipalityId: driver.requestedMunicipalityId,
+            },
+          },
+        },
+        select: {
+          id: true,
+          name: true,
+        },
+      });
+
+      if (!cooperative) {
+        throw new HttpError(
+          400,
+          'The selected cooperative is inactive or does not serve the driver’s requested municipality.',
+        );
+      }
+
+      const van = await tx.van.findUnique({
+        where: {
+          id: driver.assignedVanId,
+        },
+        select: {
+          id: true,
+          plateNumber: true,
+        },
+      });
+
+      if (!van) {
+        throw new HttpError(
+          400,
+          'The driver’s registered van could not be found.',
+        );
+      }
+
+      // Assign the approved cooperative to the van.
+      await tx.van.update({
+        where: {
+          id: van.id,
+        },
+        data: {
+          cooperativeId: cooperative.id,
+        },
+      });
+
+      // Approve the driver only after the van assignment succeeds.
+      const updatedDriver = await tx.user.update({
+        where: {
+          id: driver.id,
+        },
+        data: {
+          approvalStatus: 'APPROVED',
+          rejectionReason: null,
+          isActive: true,
+        },
+        select: {
+          id: true,
+          name: true,
+          driverId: true,
+          approvalStatus: true,
+          assignedVanId: true,
+        },
+      });
+
+      return {
+        driver: updatedDriver,
+        van,
+        cooperative,
+      };
     });
 
     await writeAudit(req, {
       action: 'DRIVER_APPROVED',
       targetType: 'Driver',
-      target: updated.name,
-      details: `Approved driver application${updated.driverId ? ` (ID ${updated.driverId})` : ''}.`,
+      target: result.driver.name,
+      details:
+        `Approved driver application and assigned van ${result.van.plateNumber} ` +
+        `to cooperative ${result.cooperative.name}.`,
     });
 
-    return res.status(200).json({ message: `${updated.name} approved.`, driver: updated });
+    return res.status(200).json({
+      success: true,
+      message: `${result.driver.name} approved and assigned to ${result.cooperative.name}.`,
+      driver: result.driver,
+      van: result.van,
+      cooperative: result.cooperative,
+    });
   } catch (error) {
-    return sendError(res, error, 'Approve Driver Error', 'Failed to approve driver.');
+    return sendError(
+      res,
+      error,
+      'Approve Driver Error',
+      'Failed to approve driver.',
+    );
   }
 };
 
@@ -657,6 +823,14 @@ export const updateCooperative = async (req, res) => {
   try {
     const { id } = req.params;
     const { name, municipalityIds, isActive } = req.body;
+    const existingCooperative = await prisma.cooperative.findUnique({
+  where: { id },
+  select: { id: true },
+});
+
+if (!existingCooperative) {
+  throw new HttpError(404, 'Cooperative not found.');
+}
 
     const data = {};
 
