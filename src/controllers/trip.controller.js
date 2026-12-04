@@ -158,8 +158,14 @@ function broadcastStopTracking(tripId, driverId) {
 }
 
 async function acquireAdvisoryLock(tx, key) {
+  // pg_advisory_xact_lock returns PostgreSQL's `void` type. Selecting that
+  // value directly makes Prisma 7's PostgreSQL adapter fail to deserialize
+  // the result. Keep the lock call in a subquery and return only an integer.
   await tx.$queryRaw`
-    SELECT pg_advisory_xact_lock(hashtext(${String(key)}))
+    SELECT 1::int AS locked
+    FROM (
+      SELECT pg_advisory_xact_lock(hashtext(${String(key)}))
+    ) AS advisory_lock
   `;
 }
 
