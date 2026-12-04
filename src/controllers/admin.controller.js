@@ -658,9 +658,12 @@ export const rejectDriver = async (req, res) => {
 // ─── Cooperative Management ───
 
 // GET /api/admin/cooperatives
-export const getCooperatives = async (req, res) => {
+export async function getCooperatives(req, res) {
   try {
-    const cooperatives = await prisma.cooperative.findMany({
+    const rows = await prisma.cooperative.findMany({
+      orderBy: {
+        name: 'asc',
+      },
       include: {
         municipalities: {
           include: {
@@ -671,39 +674,28 @@ export const getCooperatives = async (req, res) => {
               },
             },
           },
-          orderBy: {
-            municipality: {
-              name: 'asc',
-            },
-          },
         },
-      },
-      orderBy: {
-        name: 'asc',
       },
     });
 
-    return res.status(200).json({
+    return res.json({
       success: true,
-      cooperatives: cooperatives.map((cooperative) => ({
+      cooperatives: rows.map((cooperative) => ({
         id: cooperative.id,
         name: cooperative.name,
+        acronym: cooperative.acronym ?? null,
+        registeredBase: cooperative.registeredBase ?? null,
         isActive: cooperative.isActive,
-        createdAt: cooperative.createdAt,
-        municipalities: cooperative.municipalities.map(
-          (item) => item.municipality
-        ),
+        municipalities: cooperative.municipalities.map((link) => ({
+          id: link.municipality.id,
+          name: link.municipality.name,
+        })),
       })),
     });
   } catch (error) {
-    return sendError(
-      res,
-      error,
-      'Get Cooperatives Error',
-      'Failed to load cooperatives.'
-    );
+    return sendError(res, error);
   }
-};
+}
 
 // POST /api/admin/cooperatives
 export const createCooperative = async (req, res) => {
