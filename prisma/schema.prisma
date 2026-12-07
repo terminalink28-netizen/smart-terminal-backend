@@ -72,8 +72,6 @@ model User {
   assignedVanId String? @unique
   assignedVan   Van?    @relation("DriverVan", fields: [assignedVanId], references: [id])
 
-  // Driver's requested municipality and cooperative.
-  // These are preferences, not approved assignments.
   requestedMunicipalityId String?
   requestedCooperativeId  String?
 
@@ -84,10 +82,8 @@ model User {
   statusUpdates TripStatusHistory[] @relation("RecordedBy")
   qrScans       QrScanLog[]         @relation("ScannedBy")
 
-  // QR-scanned terminal attendance.
   attendanceScans Attendance[] @relation("AttendanceScannedBy")
 
-  // Historical attendance records uploaded by this user.
   importedAttendanceRecords ImportedAttendance[] @relation("ImportedAttendanceImportedBy")
 
   @@index([role, isActive])
@@ -108,16 +104,17 @@ model Cooperative {
   createdAt      DateTime @default(now())
   isActive       Boolean  @default(true)
 
-  // Approved/home cooperative of each van.
   vans Van[]
 
-  // Retained for compatibility during queue transition.
   queuedTrips Trip[] @relation("TripQueueCooperative")
 
   municipalities CooperativeMunicipality[]
   queueEntries   QueueEntry[]
 
   requestedDrivers User[] @relation("UserRequestedCooperative")
+
+  // Historical CSV attendance records
+  importedAttendance ImportedAttendance[]
 }
 
 // =====================================================
@@ -137,7 +134,6 @@ model Municipality {
 
 // =====================================================
 // COOPERATIVE-MUNICIPALITY
-// Many-to-many relationship
 // =====================================================
 
 model CooperativeMunicipality {
@@ -209,7 +205,6 @@ model Trip {
   availableSeats Int?
   totalSeats     Int?
 
-  // Legacy field retained during queue migration.
   queueCooperativeId String?
 
   route Route @relation(fields: [routeId], references: [id])
@@ -235,7 +230,6 @@ model Trip {
 
 // =====================================================
 // QUEUE ENTRY
-// Independent departure priority per cooperative.
 // =====================================================
 
 model QueueEntry {
@@ -257,8 +251,6 @@ model QueueEntry {
 
 // =====================================================
 // QR ATTENDANCE
-// One terminal attendance record per trip.
-// Created by dispatcher QR scans.
 // =====================================================
 
 model Attendance {
@@ -280,38 +272,33 @@ model Attendance {
 
 // =====================================================
 // IMPORTED HISTORICAL ATTENDANCE
-//
-// CSV records are separate from QR attendance.
-// Importing these records must not create trips,
-// queue entries, or change any trip/van status.
 // =====================================================
 
 model ImportedAttendance {
   id String @id @default(dbgenerated("gen_random_uuid()::text"))
 
-  // Snapshot values from the uploaded CSV.
   vanPlate        String
   driverName      String?
   cooperativeName String
+
+  // Optional relationship to registered cooperative
+  cooperativeId String?
+  cooperative   Cooperative? @relation(fields: [cooperativeId], references: [id], onDelete: SetNull, onUpdate: Cascade)
 
   checkInAt  DateTime
   checkOutAt DateTime?
 
   notes String?
 
-  // Backend-generated key used to reject duplicate imports.
-  importKey String @unique
-
-  // Groups records imported from the same CSV upload.
+  importKey     String  @unique
   importBatchId String?
-
-  // User who uploaded the historical record.
-  importedById String?
+  importedById  String?
 
   importedAt DateTime @default(now())
 
   importedBy User? @relation("ImportedAttendanceImportedBy", fields: [importedById], references: [id], onDelete: SetNull, onUpdate: Cascade)
 
+  @@index([cooperativeId])
   @@index([checkInAt])
   @@index([checkOutAt])
   @@index([vanPlate])
