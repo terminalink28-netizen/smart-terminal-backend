@@ -20,6 +20,8 @@ import {
   updateCooperative,
 } from '../controllers/admin.controller.js';
 
+import { getOperationalReports } from '../controllers/adminReports.controller.js';
+
 import {
   requireAuth,
   requireRoles,
@@ -31,31 +33,32 @@ const router = express.Router();
 router.use(requireAuth);
 router.use(requireRoles(['ADMIN']));
 
-// Dashboard
+// Dashboard and operational reporting.
 router.get('/dashboard', getSystemStats);
+router.get('/reports/operations', getOperationalReports);
 
-// Staff and users
+// Staff and users.
 router.post('/users', createUser);
 router.patch('/users/:id', updateUser);
 router.delete('/users/:id', deleteUser);
 
-// Driver applications
+// Driver applications.
 router.get('/drivers/pending', getPendingDrivers);
 router.patch('/drivers/:id/approve', approveDriver);
 router.patch('/drivers/:id/reject', rejectDriver);
 
-// Fleet and vans
+// Fleet and vans.
 router.post('/vans', createVan);
 router.patch('/vans/:id', updateVan);
 router.delete('/vans/:id', deleteVan);
 
-// Cooperative management
+// Cooperative management.
 router.get('/municipalities', getMunicipalities);
 router.get('/cooperatives', getCooperatives);
 router.post('/cooperatives', createCooperative);
 router.patch('/cooperatives/:id', updateCooperative);
 
-// Audit trail
+// Audit trail.
 router.get('/audit-logs', getAuditLogs);
 
 export default router;
