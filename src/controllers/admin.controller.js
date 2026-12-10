@@ -223,6 +223,244 @@ export const getSystemStats = async (req, res) => {
   }
 };
 
+// ─── Admin operational metrics ───────────────────────────────────────────────
+// GET /admin/metrics?range=7d|30d
+// Trip outcomes are grouped by their recorded terminal status-change date in
+// Asia/Manila. Route/cooperative activity is grouped by Trip.scheduledTime.
+
+function dateKeyInManila(value) {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Manila',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(value);
+
+  const part = (type) => parts.find((item) => item.type === type)?.value;
+  return `${part('year')}-${part('month')}-${part('day')}`;
+}
+
+function shiftDateKey(dateKey, days) {
+  const [year, month, day] = dateKey.split('-').map(Number);
+  return new Date(Date.UTC(year, month - 1, day + days))
+    .toISOString()
+    .slice(0, 10);
+}
+
+function manilaDayStartUtc(dateKey) {
+  const [year, month, day] = dateKey.split('-').map(Number);
+  // Philippine time is UTC+08:00 and does not observe daylight saving time.
+  return new Date(Date.UTC(year, month - 1, day, -8, 0, 0, 0));
+}
+
+function emptyDailyMetrics(startDate, days) {
+  return Array.from({ length: days }, (_, index) => {
+    const date = shiftDateKey(startDate, index);
+    return { date, completed: 0, cancelled: 0 };
+  });
+}
+
+export const getAdminMetrics = async (req, res) => {
+  try {
+    const range = String(req.query.range ?? '7d').toLowerCase();
+    if (!['7d', '30d'].includes(range)) {
+      throw new HttpError(400, 'range must be 7d or 30d.');
+    }
+
+    const days = range === '30d' ? 30 : 7;
+    const todayKey = dateKeyInManila(new Date());
+    const startDate = shiftDateKey(todayKey, 1 - days);
+    const endDateExclusive = shiftDateKey(todayKey, 1);
+    const startAt = manilaDayStartUtc(startDate);
+    const endAt = manilaDayStartUtc(endDateExclusive);
+
+    const [tripRows, terminalStatusRows, fleetGroups, driverApprovalGroups] = await Promise.all([
+      prisma.trip.findMany({
+        where: {
+          scheduledTime: {
+            gte: startAt,
+            lt: endAt,
+          },
+        },
+        select: {
+          route: {
+            select: {
+              id: true,
+              name: true,
+              origin: true,
+              destination: true,
+            },
+          },
+          van: {
+            select: {
+              cooperative: {
+                select: {
+                  id: true,
+                  name: true,
+                  acronym: true,
+                },
+              },
+            },
+          },
+          queueCooperative: {
+            select: {
+              id: true,
+              name: true,
+              acronym: true,
+            },
+          },
+        },
+        orderBy: {
+          scheduledTime: 'asc',
+        },
+      }),
+
+      prisma.tripStatusHistory.groupBy({
+        by: ['tripId', 'status'],
+        where: {
+          timestamp: {
+            gte: startAt,
+            lt: endAt,
+          },
+          status: {
+            in: ['COMPLETED', 'CANCELLED'],
+          },
+        },
+        _max: {
+          timestamp: true,
+        },
+      }),
+
+      prisma.van.groupBy({
+        by: ['status'],
+        _count: {
+          _all: true,
+        },
+      }),
+
+      prisma.user.groupBy({
+        by: ['approvalStatus'],
+        where: {
+          role: 'DRIVER',
+        },
+        _count: {
+          _all: true,
+        },
+      }),
+    ]);
+
+    // Keep only the latest terminal outcome per trip within the selected range,
+    // so repeated status-history rows cannot inflate the trip outcome chart.
+    const latestOutcomeByTrip = new Map();
+    for (const row of terminalStatusRows) {
+      const timestamp = row._max?.timestamp;
+      if (!timestamp) continue;
+
+      const event = {
+        tripId: row.tripId,
+        status: row.status,
+        timestamp,
+      };
+      const existing = latestOutcomeByTrip.get(event.tripId);
+      if (!existing || event.timestamp > existing.timestamp) {
+        latestOutcomeByTrip.set(event.tripId, event);
+      }
+    }
+
+    const tripsPerDay = emptyDailyMetrics(startDate, days);
+    const dailyByDate = new Map(tripsPerDay.map((item) => [item.date, item]));
+
+    for (const event of latestOutcomeByTrip.values()) {
+      const day = dailyByDate.get(dateKeyInManila(event.timestamp));
+      if (!day) continue;
+      if (event.status === 'COMPLETED') day.completed += 1;
+      if (event.status === 'CANCELLED') day.cancelled += 1;
+    }
+
+    const cooperativeCounts = new Map();
+    const routeCounts = new Map();
+
+    for (const trip of tripRows) {
+      const cooperative = trip.van?.cooperative ?? trip.queueCooperative;
+      const cooperativeId = cooperative?.id ?? 'unassigned';
+      const cooperativeName = cooperative?.name ?? 'Unassigned';
+      const cooperativeAcronym = cooperative?.acronym ?? '';
+
+      if (!cooperativeCounts.has(cooperativeId)) {
+        cooperativeCounts.set(cooperativeId, {
+          id: cooperativeId,
+          name: cooperativeName,
+          label: cooperativeAcronym || cooperativeName,
+          count: 0,
+        });
+      }
+      cooperativeCounts.get(cooperativeId).count += 1;
+
+      const routeId = trip.route?.id ?? 'unknown-route';
+      const routeName = trip.route?.name || `${trip.route?.origin ?? 'Unknown'} → ${trip.route?.destination ?? 'Unknown'}`;
+      if (!routeCounts.has(routeId)) {
+        routeCounts.set(routeId, {
+          id: routeId,
+          name: routeName,
+          label: routeName,
+          count: 0,
+        });
+      }
+      routeCounts.get(routeId).count += 1;
+    }
+
+    const byCooperative = [...cooperativeCounts.values()]
+      .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name))
+      .slice(0, 6);
+
+    const topRoutes = [...routeCounts.values()]
+      .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name))
+      .slice(0, 6);
+
+    const fleetStatus = fleetGroups.map((group) => ({
+      status: group.status,
+      count: group._count._all,
+    }));
+
+    const driverApprovals = driverApprovalGroups.map((group) => ({
+      status: group.approvalStatus,
+      count: group._count._all,
+    }));
+
+    const completedTrips = [...latestOutcomeByTrip.values()]
+      .filter((event) => event.status === 'COMPLETED').length;
+    const cancelledTrips = [...latestOutcomeByTrip.values()]
+      .filter((event) => event.status === 'CANCELLED').length;
+
+    return res.status(200).json({
+      range,
+      period: {
+        startDate,
+        endDate: todayKey,
+        timeZone: 'Asia/Manila',
+      },
+      summary: {
+        scheduledTrips: tripRows.length,
+        completedTrips,
+        cancelledTrips,
+      },
+      tripsPerDay,
+      byCooperative,
+      topRoutes,
+      fleetStatus,
+      driverApprovals,
+    });
+  } catch (error) {
+    return sendError(
+      res,
+      error,
+      'Admin Metrics Error',
+      'Failed to load operational metrics.'
+    );
+  }
+};
+
+
 // ─── Staff Management ────────────────────────────────────────────────────────
 
 export const createUser = async (req, res) => {
